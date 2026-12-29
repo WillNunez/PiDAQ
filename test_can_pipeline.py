@@ -90,23 +90,24 @@ class TestND2Decoder(unittest.TestCase):
 
     def test_brake_and_imu_0x078_0x079(self):
         dec = ND2CANDecoder()
-        # Long accel = -9.80665 m/s^2 (-1.0 G) -> raw = (-9.80665 + 40) / 0.005 = 6039
-        # Yaw = -15.5 deg/s -> signed 11-bit -155
-        # Brake raw = 156 + 128 = 284 -> 50.0%
-        yaw_twos = (-155) & 0x7FF
+        # Verified ND-2 scaling: 0.00434 m/s^2 per bit, offset 34.72 (center 8000)
+        # Long accel = -9.80665 m/s^2 (-1.0 G braking) -> raw = (-9.80665 + 34.72) / 0.00434 = 5740
+        # Right turn Yaw = +15.5 deg/s -> yaw_sign=-1.0, scale=0.03581 -> raw = -433 (signed 11-bit)
+        # Brake raw = 153 + 128 = 281 -> 50.0%
+        yaw_twos = (-433) & 0x7FF
         frame_078 = _pack_bits([
-            (2, 14, 6039),
+            (2, 14, 5740),
             (16, 11, yaw_twos),
-            (28, 12, 284),
+            (28, 12, 281),
         ])
         dec.decode_frame(ID_BRAKE_IMU, frame_078, timestamp=2.0)
         self.assertAlmostEqual(dec.state.brake_pressure_pct, 50.0, places=1)
         self.assertEqual(dec.state.brake_switch, 1)
         self.assertAlmostEqual(dec.state.long_g, -1.0, places=2)
-        self.assertAlmostEqual(dec.state.yaw_rate_dps, -15.5, places=1)
+        self.assertAlmostEqual(dec.state.yaw_rate_dps, 15.5, places=1)
 
-        # Lat accel = +11.768 m/s^2 (+1.20 G) -> raw = (11.768 + 40) / 0.005 = 10354
-        frame_079 = _pack_bits([(2, 14, 10354)])
+        # Right turn Lat accel = +1.20 G (+11.768 m/s^2) -> lat_sign=-1.0 -> raw = (-11.768 + 34.72) / 0.00434 = 5288
+        frame_079 = _pack_bits([(2, 14, 5288)])
         dec.decode_frame(ID_LAT_IMU, frame_079, timestamp=2.01)
         self.assertAlmostEqual(dec.state.lat_g, 1.20, places=2)
         self.assertTrue(dec.state.has_can_imu)

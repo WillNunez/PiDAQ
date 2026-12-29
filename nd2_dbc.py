@@ -125,26 +125,30 @@ class ND2Calibration:
     steer_scale_deg: float = 0.1        # Degrees per raw count
     steer_sign: float = 1.0             # +1.0 = positive right, -1.0 to invert
 
-    brake_zero_raw: float = 156.0       # Raw 12-bit value with foot off brake
+    brake_zero_raw: float = 153.0       # Raw 12-bit value with foot off brake (verified Dec 29 ND2 drive)
     brake_full_span_raw: float = 256.0  # Raw delta for 100% hard threshold braking
     brake_switch_pct: float = 2.0       # % threshold for Brake Switch = 1
 
     wheel_speed_offset: float = 10000.0 # Offset in 0.01 km/h units (10000 = 100.00 km/h)
     wheel_speed_scale_kmh: float = 0.01 # km/h per raw count
 
-    # DSC IMU acceleration calibration (0x078 long, 0x079 lat)
-    long_g_offset_mps2: float = 40.0
-    long_g_scale_mps2: float = 0.005
+    # DSC IMU acceleration & yaw calibration (verified against 4-wheel-speed kinematics
+    # on real ND-2 drives: r=0.995 yaw, r=0.937 lat G, r=0.915 long G).
+    # Sign convention (matches VEHICLE_DYNAMICS_SYNC.md):
+    #   Right turn -> +Steering Angle, +G Force Lat, +Yaw Rate
+    #   Acceleration -> +G Force Long, Braking -> -G Force Long
+    long_g_offset_mps2: float = 34.72   # 8000 * 0.00434 m/s^2
+    long_g_scale_mps2: float = 0.00434
     long_g_sign: float = 1.0
     long_g_zero_bias: float = 0.0
 
-    lat_g_offset_mps2: float = 40.0
-    lat_g_scale_mps2: float = 0.005
-    lat_g_sign: float = 1.0
+    lat_g_offset_mps2: float = 34.72    # 8000 * 0.00434 m/s^2
+    lat_g_scale_mps2: float = 0.00434
+    lat_g_sign: float = -1.0            # Inverted raw DSC axis so right turn = +Lat G
     lat_g_zero_bias: float = 0.0
 
-    yaw_scale_dps: float = 0.1
-    yaw_sign: float = 1.0
+    yaw_scale_dps: float = 0.03581      # 0.000625 rad/s (1/1600 rad/s) per raw bit
+    yaw_sign: float = -1.0              # Inverted raw DSC axis so right turn = +Yaw Rate
     yaw_zero_bias: float = 0.0
 
     coolant_offset_c: float = 40.0

@@ -446,14 +446,18 @@ class ELM327FilteredBackend(CANBackendBase):
 
         cmd, pid_hex, n_bytes, key, fn = self.OBD_SLOW_PIDS[slot - 1]
 
-        # Temporarily restore ISO-TP formatting & clear filter for one fast PID query
-        self._send_at("ATCRA", 0.06)
+        # Temporarily restore ISO-TP formatting & explicitly route ECU replies (0x7E8)
+        # Note: many ELM327 v1.5 clones ignore bare `ATCRA` and keep the previous CAN filter!
+        cra_resp = self._send_at("ATCRA 7E8", 0.08)
+        if "?" in cra_resp:
+            self._send_at("ATCF 7E8", 0.08)
+            self._send_at("ATCM 7FF", 0.08)
         self._send_at("ATCAF1", 0.06)
         self._send_at("ATH0", 0.06)
         self._send_at("ATS1", 0.06)
         self._in_can_mode = False
 
-        raw = self._send_at(cmd, 0.18)
+        raw = self._send_at(cmd, 0.35)
         data_bytes = self._parse_obd_response(raw, pid_hex, n_bytes)
         if data_bytes is not None:
             try:
