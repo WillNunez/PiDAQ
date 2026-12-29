@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 """
-Convert MoTeC CSV Telemetry to Native MoTeC .ld Binary & .ldx Index Files
-========================================================================
-Enables MoTeC i2 Pro to natively open session logs with full metadata:
-Venue, Vehicle ID, Driver, Session, Date/Time, and Lap Beacon Markers.
+Convert PiDAQ MoTeC CSV Telemetry to Native MoTeC .ld Binary & .ldx Index Files
+===============================================================================
+Produces clean, fixed-rate MoTeC i2 Pro sessions with:
+  - Strict uniform time-grid resampling (eliminates lap/beacon time drift in i2 Pro)
+  - High-precision GPS Latitude & Longitude (int32 @ 1e-7 deg = 1.1 cm resolution)
+  - Full Mazda ND-2 HS-CAN driver-coaching channels (Steering Angle, Brake Pressure,
+    4-Wheel Speeds, G Force Lat/Long, Yaw Rate, Gear, Throttle Pos, Engine RPM)
+  - Backward compatibility with legacy OBD-II CSVs from `obd_logger.py`
+  - Companion `.ldx` XML lap-beacon markers and session metadata
 """
 
-import sys
-import struct
+import argparse
 import datetime
+import struct
+import sys
 from pathlib import Path
-from typing import Optional, List, Dict, Tuple
+from typing import Dict, List, Optional, Tuple
 import numpy as np
 
-# Import local ldparser
 try:
     from ldparser import ldData, ldHead, ldChan, ldEvent
 except ImportError:
@@ -21,26 +26,70 @@ except ImportError:
     from ldparser import ldData, ldHead, ldChan, ldEvent
 
 
+# Channel definitions:
+#   (CSV Column, MoTeC Long Name, Short Name, Units, ld_dtype, dec_places, interp_mode)
+# interp_mode: "linear" | "step" | "angle" | "impulse"
+CHANNEL_SPECS: List[Tuple[str, str, str, str, object, int, str]] = [
+    # Core Driver Coaching & Chassis Dynamics (HS-CAN)
+    ("Engine RPM", "Engine RPM", "RPM", "rpm", np.float32, 0, "linear"),
+    ("Ground Speed", "Ground Speed", "Speed", "km/h", np.float32, 0, "linear"),
+    ("Throttle Pos", "Throttle Pos", "Throt", "%", np.float32, 0, "linear"),
+    ("Brake Pressure", "Brake Pressure", "Brake", "%", np.float32, 0, "linear"),
+    ("Brake Pressure Raw", "Brake Pressure Raw", "BrkRaw", "cnt", np.float32, 0, "linear"),
+    ("Brake Switch", "Brake Switch", "BrkSw", "", np.int16, 0, "step"),
+    ("Steering Angle", "Steering Angle", "Steer", "deg", np.float32, 0, "linear"),
+    ("Steering Rate", "Steering Rate", "StrRate", "deg/s", np.float32, 0, "linear"),
+    ("Gear", "Gear", "Gear", "", np.int16, 0, "step"),
+    ("G Force Lat", "G Force Lat", "LatG", "G", np.float32, 0, "linear"),
+    ("G Force Long", "G Force Long", "LongG", "G", np.float32, 0, "linear"),
+    ("Yaw Rate", "Yaw Rate", "Yaw", "deg/s", np.float32, 0, "linear"),
+    ("Wheel Speed FL", "Wheel Speed FL", "WS_FL", "km/h", np.float32, 0, "linear"),
+    ("Wheel Speed FR", "Wheel Speed FR", "WS_FR", "km/h", np.float32, 0, "linear"),
+    ("Wheel Speed RL", "Wheel Speed RL", "WS_RL", "km/h", np.float32, 0, "linear"),
+    ("Wheel Speed RR", "Wheel Speed RR", "WS_RR", "km/h", np.float32, 0, "linear"),
+    ("Front Brake Slip", "Front Brake Slip", "F_Slip", "%", np.float32, 0, "linear"),
+    ("Rear Drive Slip", "Rear Drive Slip", "R_Slip", "%", np.float32, 0, "linear"),
+    # Powertrain Health
+    ("Coolant Temp", "Coolant Temp", "ECT", "C", np.float32, 0, "linear"),
+    ("Engine Load", "Engine Load", "Load", "%", np.float32, 0, "linear"),
+    ("Intake Temp", "Intake Air Temp", "IAT", "C", np.float32, 0, "linear"),
+    ("Battery Volt", "Battery Voltage", "Batt", "V", np.float32, 0, "linear"),
+    ("Timing Adv", "Timing Advance", "Timing", "deg", np.float32, 0, "linear"),
+    ("Fuel Level", "Fuel Level", "Fuel", "%", np.float32, 0, "linear"),
+    # GPS Spatial (int32 @ dec=7 preserves 1e-7 deg = ~1.1 cm accuracy for i2 Pro Track Map!)
+    ("GPS Speed", "GPS Speed", "GPS_Spd", "km/h", np.float32, 0, "linear"),
+    ("GPS Lat", "GPS Latitude", "GPS_Lat", "deg", np.int32, 7, "linear"),
+    ("GPS Long", "GPS Longitude", "GPS_Lon", "deg", np.int32, 7, "linear"),
+    ("GPS Altitude", "GPS Altitude", "GPS_Alt", "m", np.float32, 0, "linear"),
+    ("GPS Heading", "GPS Heading", "GPS_Head", "deg", np.float32, 0, "angle"),
+    ("Satellites", "Satellites", "Sats", "", np.int16, 0, "step"),
+    # Lap Timing & Beacons
+    ("Lap", "Lap Number", "Lap", "", np.int16, 0, "step"),
+    ("Lap Time", "Lap Time", "LapTime", "s", np.float32, 0, "linear"),
+    ("Lap Distance", "Lap Distance", "LapDist", "m", np.float32, 0, "linear"),
+    ("Beacon", "Beacon", "Beacon", "", np.int16, 0, "impulse"),
+]
+
+
 def parse_motec_csv(csv_path: Path) -> Tuple[Dict[str, str], List[str], List[Dict[str, float]], List[float]]:
     """
-    Parses a MoTeC CSV file into:
-    - metadata dictionary (Venue, Vehicle, Driver, Date, Time, etc.)
-    - channel names list
-    - list of row dictionaries mapping channel name -> float value
-    - beacon times list (timestamps where Beacon == 1 or Lap changes)
+    Parse a MoTeC CSV file into:
+      - metadata dict
+      - channel_names list
+      - list of row dicts (channel -> float)
+      - beacon_times list (timestamps where Beacon > 0 or Lap increments)
     """
     with open(csv_path, "r", encoding="utf-8", errors="ignore") as f:
         lines = [l.strip() for l in f if l.strip()]
 
-    metadata = {}
-    channel_names = []
+    metadata: Dict[str, str] = {}
+    channel_names: List[str] = []
     header_idx = -1
 
     for i, line in enumerate(lines):
-        if line.startswith('"Time"') or line.startswith('Time,'):
+        if line.startswith('"Time"') or line.startswith("Time,"):
             header_idx = i
             break
-        # Header metadata lines: "Venue","Streets of Willow"
         parts = [p.strip().strip('"') for p in line.split(",")]
         if len(parts) >= 2:
             metadata[parts[0]] = parts[1]
@@ -48,19 +97,16 @@ def parse_motec_csv(csv_path: Path) -> Tuple[Dict[str, str], List[str], List[Dic
     if header_idx == -1:
         raise ValueError(f"Could not find channel header row in {csv_path}")
 
-    # Channel header row
     channel_names = [c.strip().strip('"') for c in lines[header_idx].split(",")]
 
-    # Optional units row (starts with "s" or "rpm" or "%")
     data_start_idx = header_idx + 1
     if data_start_idx < len(lines):
-        first_char = lines[data_start_idx].strip().strip('"')[0] if lines[data_start_idx].strip().strip('"') else ""
-        if first_char.isalpha():
-            # This is the units row
+        first_token = lines[data_start_idx].split(",")[0].strip().strip('"')
+        if first_token and first_token[0].isalpha():
             data_start_idx += 1
 
-    records = []
-    beacon_times = [0.0]  # Lap 1 start at 0.0s
+    records: List[Dict[str, float]] = []
+    beacon_times: List[float] = [0.0]
     last_lap = 1
 
     for line in lines[data_start_idx:]:
@@ -72,98 +118,133 @@ def parse_motec_csv(csv_path: Path) -> Tuple[Dict[str, str], List[str], List[Dic
             for col_name, val_str in zip(channel_names, parts):
                 clean_val = val_str.strip().strip('"')
                 row[col_name] = float(clean_val) if clean_val else 0.0
-
             records.append(row)
 
-            # Check for beacon trigger or lap increment
             t = row.get("Time", 0.0)
             beacon = row.get("Beacon", 0.0)
             lap = int(row.get("Lap", 1))
-
             if beacon > 0 or (lap > last_lap and t > 10.0):
                 beacon_times.append(t)
                 last_lap = lap
-
         except Exception:
             continue
 
     return metadata, channel_names, records, beacon_times
 
 
-def convert_csv_to_motec_ld(csv_path: Path, output_ld_path: Optional[Path] = None) -> Tuple[Path, Path]:
+def _resample_series(
+    src_t: np.ndarray,
+    src_y: np.ndarray,
+    grid_t: np.ndarray,
+    mode: str,
+) -> np.ndarray:
+    """Resample an irregularly sampled series onto a strict uniform MoTeC time grid."""
+    if len(src_t) == 1:
+        return np.full(len(grid_t), src_y[0], dtype=np.float64)
+
+    if mode == "step":
+        idx = np.searchsorted(src_t, grid_t, side="right") - 1
+        idx = np.clip(idx, 0, len(src_y) - 1)
+        return src_y[idx]
+
+    if mode == "angle":
+        rad = np.deg2rad(src_y)
+        unwrapped = np.unwrap(rad)
+        interp_rad = np.interp(grid_t, src_t, unwrapped)
+        return np.mod(np.rad2deg(interp_rad), 360.0)
+
+    if mode == "impulse":
+        out = np.zeros(len(grid_t), dtype=np.float64)
+        hit_times = src_t[src_y > 0.5]
+        for ht in hit_times:
+            pos = int(np.argmin(np.abs(grid_t - ht)))
+            out[pos] = 1.0
+        return out
+
+    return np.interp(grid_t, src_t, src_y)
+
+
+def convert_csv_to_motec_ld(
+    csv_path: Path,
+    output_ld_path: Optional[Path] = None,
+    target_hz: Optional[int] = None,
+) -> Tuple[Path, Path]:
     """
-    Converts a MoTeC CSV file to native .ld and .ldx files.
+    Convert a MoTeC CSV file to native fixed-rate `.ld` and `.ldx` files.
     """
     csv_path = Path(csv_path)
     if output_ld_path is None:
-        # Replace _motec.csv or _telemetry.csv with .ld
         base_name = csv_path.stem
-        if base_name.endswith("_motec"):
-            base_name = base_name[:-6]
-        elif base_name.endswith("_telemetry"):
-            base_name = base_name[:-10]
+        for suffix in ("_hscan_motec", "_motec", "_telemetry"):
+            if base_name.endswith(suffix):
+                base_name = base_name[:-len(suffix)]
+                break
         output_ld_path = csv_path.parent / f"{base_name}.ld"
     else:
         output_ld_path = Path(output_ld_path)
 
     metadata, channel_names, records, beacon_times = parse_motec_csv(csv_path)
-
     if not records:
         raise ValueError(f"No data rows found in {csv_path}")
 
-    # Determine sample rate
-    times = [r["Time"] for r in records if "Time" in r]
-    if len(times) > 1 and times[-1] > times[0]:
-        duration = times[-1] - times[0]
-        freq = max(1, min(100, int(round(len(times) / duration))))
+    # Build monotonic source time axis
+    raw_t = np.array([r.get("Time", 0.0) for r in records], dtype=np.float64)
+    # Shift to start at t=0.0 so beacons align cleanly
+    t_offset = raw_t[0]
+    src_t = raw_t - t_offset
+    beacon_times_rel = sorted({max(0.0, bt - t_offset) for bt in beacon_times})
+    if not beacon_times_rel or beacon_times_rel[0] > 0.01:
+        beacon_times_rel.insert(0, 0.0)
+
+    # Deduplicate non-increasing timestamps (keep last value at identical timestamp)
+    if len(src_t) > 1:
+        keep_mask = np.ones(len(src_t), dtype=bool)
+        for i in range(len(src_t) - 1):
+            if src_t[i + 1] <= src_t[i]:
+                keep_mask[i] = False
+        src_t = src_t[keep_mask]
+        records = [rec for rec, keep in zip(records, keep_mask) if keep]
+
+    duration = float(src_t[-1] - src_t[0]) if len(src_t) > 1 else 0.0
+    if target_hz is not None:
+        freq = max(1, min(100, int(target_hz)))
     else:
-        freq = 4  # Default 4 Hz for OBD
+        meta_sr = metadata.get("Sample Rate", "")
+        if meta_sr.isdigit():
+            freq = max(1, min(100, int(meta_sr)))
+        elif duration > 0.0:
+            freq = max(1, min(100, int(round(len(src_t) / duration))))
+        else:
+            freq = 10
 
-    # Channel mappings: (CSV Column, MoTeC Long Name, Short Name, Units, dtype)
-    CHANNEL_MAP = [
-        ("Engine RPM", "Engine RPM", "RPM", "rpm", np.float32),
-        ("Ground Speed", "Ground Speed", "Speed", "km/h", np.float32),
-        ("Throttle Pos", "Throttle Pos", "Throt", "%", np.float32),
-        ("Coolant Temp", "Coolant Temp", "ECT", "C", np.float32),
-        ("Engine Load", "Engine Load", "Load", "%", np.float32),
-        ("Intake Temp", "Intake Air Temp", "IAT", "C", np.float32),
-        ("Battery Volt", "Battery Voltage", "Batt", "V", np.float32),
-        ("Timing Adv", "Timing Advance", "Timing", "deg", np.float32),
-        ("Fuel Level", "Fuel Level", "Fuel", "%", np.float32),
-        ("GPS Speed", "GPS Speed", "GPS_Spd", "km/h", np.float32),
-        ("GPS Lat", "GPS Latitude", "GPS_Lat", "deg", np.float32),
-        ("GPS Long", "GPS Longitude", "GPS_Lon", "deg", np.float32),
-        ("GPS Altitude", "GPS Altitude", "GPS_Alt", "m", np.float32),
-        ("GPS Heading", "GPS Heading", "GPS_Head", "deg", np.float32),
-        ("Satellites", "Satellites", "Sats", "", np.int16),
-        ("Lap", "Lap Number", "Lap", "", np.int16),
-        ("Lap Time", "Lap Time", "LapTime", "s", np.float32),
-        ("Lap Distance", "Lap Distance", "LapDist", "m", np.float32),
-        ("Beacon", "Beacon", "Beacon", "", np.int16),
-    ]
+    if duration > 0.0:
+        n_samples = max(2, int(round(duration * freq)) + 1)
+        grid_t = np.linspace(0.0, (n_samples - 1) / float(freq), n_samples, dtype=np.float64)
+    else:
+        grid_t = np.array([0.0], dtype=np.float64)
 
+    # Build channel data resampled onto the uniform grid
     channels_meta = []
-    dtype_float = np.float32
-    dtype_int = np.int16
-
-    # Extract available channels
-    for csv_col, motec_name, short_name, units, dtype in CHANNEL_MAP:
+    for csv_col, motec_name, short_name, units, ld_dtype, dec_places, interp_mode in CHANNEL_SPECS:
         if csv_col in channel_names:
-            arr = np.array([r.get(csv_col, 0.0) for r in records], dtype=dtype)
-            channels_meta.append((motec_name, short_name, units, arr, dtype))
+            src_y = np.array([r.get(csv_col, 0.0) for r in records], dtype=np.float64)
+            resampled = _resample_series(src_t, src_y, grid_t, interp_mode)
+            # Keep float64 in chan._data when using scaled int32 (dec > 0) so ldData.write()
+            # scales before casting to int32 without float32 quantization loss!
+            arr = resampled if dec_places > 0 else resampled.astype(ld_dtype)
+            channels_meta.append((motec_name, short_name, units, arr, ld_dtype, dec_places))
 
-    # Add any remaining columns in CSV that weren't in CHANNEL_MAP
-    mapped_csv_cols = {c[0] for c in CHANNEL_MAP}
+    mapped_csv_cols = {c[0] for c in CHANNEL_SPECS}
     for col in channel_names:
         if col not in mapped_csv_cols and col != "Time":
-            arr = np.array([r.get(col, 0.0) for r in records], dtype=dtype_float)
-            sname = col[:8]
-            channels_meta.append((col, sname, "", arr, dtype_float))
+            src_y = np.array([r.get(col, 0.0) for r in records], dtype=np.float64)
+            resampled = _resample_series(src_t, src_y, grid_t, "linear").astype(np.float32)
+            channels_meta.append((col[:31], col[:8], "", resampled, np.float32, 0))
 
     if not channels_meta:
         raise ValueError("No valid numeric telemetry channels to export.")
 
-    # Calculate MoTeC pointers
+    # Calculate MoTeC binary layout pointers
     meta_ptr = struct.calcsize(ldHead.fmt) + struct.calcsize(ldEvent.fmt)
     chanheadsize = struct.calcsize(ldChan.fmt)
     data_ptr = meta_ptr + len(channels_meta) * chanheadsize
@@ -176,7 +257,6 @@ def convert_csv_to_motec_ld(csv_path: Path, output_ld_path: Optional[Path] = Non
     event_name = "TrackSession"
     session_num = "1"
 
-    # Parse log date/time
     log_date = metadata.get("Log Date", datetime.datetime.now().strftime("%d/%m/%Y"))
     log_time = metadata.get("Log Time", datetime.datetime.now().strftime("%H:%M:%S"))
     try:
@@ -188,35 +268,33 @@ def convert_csv_to_motec_ld(csv_path: Path, output_ld_path: Optional[Path] = Non
     head = ldHead(
         meta_ptr, data_ptr, event_ptr, event,
         driver, vehicle, venue,
-        session_dt, comment
+        session_dt, comment,
     )
 
     channs, prev, nxt = [], 0, meta_ptr + chanheadsize
-    for n, (name, sname, unit, arr, dtype) in enumerate(channels_meta):
+    for n, (name, sname, unit, arr, ld_dtype, dec_places) in enumerate(channels_meta):
         chan = ldChan(
             None, meta_ptr, prev, nxt if n < len(channels_meta) - 1 else 0,
-            data_ptr, len(arr), dtype, freq, 0, 1, 1, 0,
-            name, sname, unit
+            data_ptr, len(arr), ld_dtype, freq, 0, 1, 1, dec_places,
+            name, sname, unit,
         )
         chan._data = arr
         prev = meta_ptr
         meta_ptr = nxt
         nxt += chanheadsize
-        data_ptr += chan._data.nbytes
+        data_ptr += len(arr) * np.dtype(ld_dtype).itemsize
         channs.append(chan)
 
     ld_obj = ldData(head, channs)
     ld_obj.write(str(output_ld_path))
-    print(f"[+] Exported MoTeC .ld binary: {output_ld_path.name}")
+    print(f"[+] Exported MoTeC .ld binary: {output_ld_path.name} ({len(channs)} ch @ {freq} Hz, {len(grid_t)} samples)")
 
-    # Generate companion .ldx file (XML markers and metadata)
+    # Generate companion .ldx XML index with lap beacons
     ldx_path = output_ld_path.with_suffix(".ldx")
-    markers_xml = []
-    for b_time in beacon_times:
-        markers_xml.append(f'        <Marker Flags="0" Time="{b_time:.6f}" Value="{b_time:.6f}" Version="100"/>')
-
-    if not markers_xml:
-        markers_xml.append('        <Marker Flags="0" Time="0.000000" Value="0.000000" Version="100"/>')
+    markers_xml = [
+        f'        <Marker Flags="0" Time="{b_time:.6f}" Value="{b_time:.6f}" Version="100"/>'
+        for b_time in beacon_times_rel
+    ]
 
     ldx_content = f"""<?xml version="1.0"?>
 <LDXFile ExplicitTime="0" Version="1.6">
@@ -243,30 +321,28 @@ def convert_csv_to_motec_ld(csv_path: Path, output_ld_path: Optional[Path] = Non
     return output_ld_path, ldx_path
 
 
-def convert_all_in_dir(logs_dir: Path):
-    """Converts all CSV files in a directory to .ld / .ldx."""
+def convert_all_in_dir(logs_dir: Path, target_hz: Optional[int] = None) -> None:
     logs_dir = Path(logs_dir)
     csv_files = list(logs_dir.glob("*.csv"))
     print(f"[*] Found {len(csv_files)} CSV files in {logs_dir}")
     converted = 0
     for csv_file in csv_files:
         try:
-            convert_csv_to_motec_ld(csv_file)
+            convert_csv_to_motec_ld(csv_file, target_hz=target_hz)
             converted += 1
-        except Exception as e:
-            print(f"[-] Could not convert {csv_file.name}: {e}")
+        except Exception as exc:
+            print(f"[-] Could not convert {csv_file.name}: {exc}")
     print(f"[+] Successfully converted {converted} files to native MoTeC .ld/.ldx format!")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1:
-        target = Path(sys.argv[1])
-        if target.is_dir():
-            convert_all_in_dir(target)
-        else:
-            convert_csv_to_motec_ld(target)
+    parser = argparse.ArgumentParser(description="Convert PiDAQ CSV logs to native MoTeC .ld/.ldx")
+    parser.add_argument("target", nargs="?", default=None, help="CSV file or directory (default: ./logs)")
+    parser.add_argument("--hz", type=int, default=None, help="Force fixed resampling rate in Hz (e.g. 20 or 50)")
+    args = parser.parse_args()
+
+    target = Path(args.target) if args.target else (Path(__file__).parent / "logs")
+    if target.is_dir():
+        convert_all_in_dir(target, target_hz=args.hz)
     else:
-        # Default: convert all in local logs dir
-        local_dir = Path(__file__).parent / "logs"
-        if local_dir.exists():
-            convert_all_in_dir(local_dir)
+        convert_csv_to_motec_ld(target, target_hz=args.hz)

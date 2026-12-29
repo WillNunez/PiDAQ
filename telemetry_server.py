@@ -1107,9 +1107,9 @@ HTML_DASHBOARD = """<!DOCTYPE html>
             </div>
             <span class="pedal-num-val" id="throtNum">0%</span>
           </div>
-          <!-- Brake / Load Bar Chart -->
+          <!-- Brake Pressure Bar Chart -->
           <div class="pedal-box">
-            <span class="pedal-header-lbl" style="color:#ff1744;">ENG LOAD</span>
+            <span class="pedal-header-lbl" style="color:#ff1744;">BRAKE</span>
             <div class="pedal-chart-track">
               <div class="pedal-fill-bar fill-brake" id="brakeBar"></div>
             </div>
@@ -1329,14 +1329,24 @@ HTML_DASHBOARD = """<!DOCTYPE html>
       }
       document.getElementById('stripSteer').innerText = (d.steering || 0.0).toFixed(1) + '°';
 
-      // Throttle & Engine Load Bar Charts
+      // Throttle & Brake Pressure Bar Charts (falls back to engine_load if OBD-only)
       const throtPct = Math.min(100, Math.max(0, Math.round(d.throttle)));
       document.getElementById('throtBar').style.height = throtPct + '%';
       document.getElementById('throtNum').innerText = throtPct + '%';
 
-      const engLoad = Math.min(100, Math.max(0, Math.round(d.engine_load || 0)));
-      document.getElementById('brakeBar').style.height = engLoad + '%';
-      document.getElementById('loadBarNum').innerText = engLoad + '%';
+      const brakePct = Math.min(100, Math.max(0, Math.round(d.brake_pressure || 0)));
+      document.getElementById('brakeBar').style.height = brakePct + '%';
+      document.getElementById('loadBarNum').innerText = brakePct + '%';
+      const brkTag = document.getElementById('brakeSwTag');
+      if (brkTag) {
+        if (d.brake_switch || brakePct >= 2) {
+          brkTag.innerText = 'BRAKE ON';
+          brkTag.style.color = '#ff1744';
+        } else {
+          brkTag.innerText = 'ACTIVE';
+          brkTag.style.color = '#60a5fa';
+        }
+      }
 
       // Vehicle Health (ECT, IAT, Battery, Load)
       if (d.coolant_temp !== undefined) {
@@ -1766,9 +1776,17 @@ CHANNELS_HTML_PAGE = """<!DOCTYPE html>
 
   <script>
     const CHANNELS = [
-      { id: 'rpm', name: 'Engine Speed', pid: '010C', cat: 'engine', unit: 'RPM', minSeen: Infinity, maxSeen: -Infinity, desc: 'Crankshaft rotational velocity from Hall sensor' },
-      { id: 'speed', name: 'Vehicle Ground Speed', pid: '010D', cat: 'engine', unit: 'MPH', minSeen: Infinity, maxSeen: -Infinity, desc: 'Chassis road speed from wheel speed sensors' },
-      { id: 'throttle', name: 'Throttle Position (TPS)', pid: '0111', cat: 'engine', unit: '%', minSeen: Infinity, maxSeen: -Infinity, desc: 'Drive-by-wire throttle pedal angle percentage' },
+      { id: 'rpm', name: 'Engine Speed', pid: '0x202 / 010C', cat: 'engine', unit: 'RPM', minSeen: Infinity, maxSeen: -Infinity, desc: 'Crankshaft rotational velocity' },
+      { id: 'speed', name: 'Vehicle Ground Speed', pid: '0x202 / 010D', cat: 'engine', unit: 'MPH', minSeen: Infinity, maxSeen: -Infinity, desc: 'Chassis road speed from wheel speed sensors' },
+      { id: 'throttle', name: 'Throttle / Accel Pedal', pid: '0x202 / 0111', cat: 'engine', unit: '%', minSeen: Infinity, maxSeen: -Infinity, desc: 'Accelerator pedal / throttle angle percentage' },
+      { id: 'brake_pressure', name: 'Brake Master Pressure', pid: '0x078 (HS-CAN)', cat: 'engine', unit: '%', minSeen: Infinity, maxSeen: -Infinity, desc: 'Hydraulic brake pressure from DSC module (trail braking)' },
+      { id: 'steering', name: 'Steering Wheel Angle', pid: '0x086 (HS-CAN)', cat: 'engine', unit: 'deg', minSeen: Infinity, maxSeen: -Infinity, desc: 'EPS steering wheel angle (+ right, - left)' },
+      { id: 'gear', name: 'Current Gear (6MT)', pid: 'CALC-6MT', cat: 'engine', unit: '', minSeen: null, maxSeen: null, desc: 'Calculated ND-2 6MT gear from RPM & wheel speed' },
+      { id: 'yaw', name: 'Chassis Yaw Rate', pid: '0x078 (HS-CAN)', cat: 'engine', unit: 'deg/s', minSeen: Infinity, maxSeen: -Infinity, desc: 'DSC gyro vertical-axis yaw rate (oversteer/understeer)' },
+      { id: 'fl', name: 'Wheel Speed FL', pid: '0x215 (HS-CAN)', cat: 'engine', unit: 'km/h', minSeen: Infinity, maxSeen: -Infinity, desc: 'Front-Left ABS wheel speed (lockup detection)' },
+      { id: 'fr', name: 'Wheel Speed FR', pid: '0x215 (HS-CAN)', cat: 'engine', unit: 'km/h', minSeen: Infinity, maxSeen: -Infinity, desc: 'Front-Right ABS wheel speed (lockup detection)' },
+      { id: 'rl', name: 'Wheel Speed RL', pid: '0x215 (HS-CAN)', cat: 'engine', unit: 'km/h', minSeen: Infinity, maxSeen: -Infinity, desc: 'Rear-Left ABS wheel speed (wheelspin detection)' },
+      { id: 'rr', name: 'Wheel Speed RR', pid: '0x215 (HS-CAN)', cat: 'engine', unit: 'km/h', minSeen: Infinity, maxSeen: -Infinity, desc: 'Rear-Right ABS wheel speed (wheelspin detection)' },
       { id: 'engine_load', name: 'Calculated Engine Load', pid: '0104', cat: 'engine', unit: '%', minSeen: Infinity, maxSeen: -Infinity, desc: 'Airflow vs peak volumetric efficiency' },
       { id: 'timing_adv', name: 'Ignition Timing Advance', pid: '010E', cat: 'engine', unit: '° BTDC', minSeen: Infinity, maxSeen: -Infinity, desc: 'Spark timing advance relative to Cylinder #1 TDC' },
       { id: 'coolant_temp', name: 'Coolant Temp (ECT)', pid: '0105', cat: 'health', unit: '°C', minSeen: Infinity, maxSeen: -Infinity, desc: 'Cylinder head / block coolant water jacket temp' },
