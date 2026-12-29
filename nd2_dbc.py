@@ -58,7 +58,7 @@ ID_COOLANT = 0x420        # Coolant temp / status
 ID_WHEEL_SPEEDS_ALT = 0x4B0  # Legacy Mazda / vcan0 wheel speeds
 
 # Priority groups for ELM327 single-filter polling vs SocketCAN listening
-HS_CAN_FAST_IDS = [ID_POWERTRAIN, ID_STEERING, ID_BRAKE_IMU, ID_WHEEL_SPEEDS]
+HS_CAN_FAST_IDS = [ID_POWERTRAIN, ID_STEERING, ID_BRAKE_IMU, ID_WHEEL_SPEEDS, ID_WHEEL_SPEEDS_ALT]
 HS_CAN_MEDIUM_IDS = [ID_LAT_IMU]
 HS_CAN_SLOW_IDS = [ID_COOLANT]
 HS_CAN_ALL_IDS = HS_CAN_FAST_IDS + HS_CAN_MEDIUM_IDS + HS_CAN_SLOW_IDS
@@ -216,6 +216,16 @@ class ND2TelemetryState:
     timing_adv_deg: float = 10.0
     fuel_level_pct: float = 75.0
     battery_v: float = 13.5
+    throttle_blade_pct: float = 0.0     # OBD 0111 ECU throttle plate (compare vs 0x202 pedal)
+    map_kpa: float = 0.0                # OBD 010B Intake Manifold Pressure (kPa)
+    maf_gps: float = 0.0                # OBD 0110 Mass Air Flow (g/s)
+    stft_b1_pct: float = 0.0            # OBD 0106 Short Term Fuel Trim B1 (%)
+    ltft_b1_pct: float = 0.0            # OBD 0107 Long Term Fuel Trim B1 (%)
+    lambda_cmd: float = 1.0             # OBD 0144 Commanded Air-Fuel Equivalence Ratio
+    cat_temp_c: float = 0.0             # OBD 013C Catalyst Temp B1S1 (C)
+    ambient_temp_c: float = 0.0         # OBD 0146 Ambient Air Temp (C)
+    baro_kpa: float = 101.0             # OBD 0133 Barometric Pressure (kPa)
+    oil_temp_c: float = 0.0             # OBD 015C Engine Oil Temp (C, if supported)
 
     # Frame reception diagnostics
     frame_counts: Dict[int, int] = field(default_factory=dict)

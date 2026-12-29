@@ -85,6 +85,7 @@ CSV_COLUMNS = [
     ("Gear", ""),
     ("G Force Lat", "G"),
     ("G Force Long", "G"),
+    ("Resultant G", "G"),
     ("Yaw Rate", "deg/s"),
     ("Wheel Speed FL", "km/h"),
     ("Wheel Speed FR", "km/h"),
@@ -92,12 +93,24 @@ CSV_COLUMNS = [
     ("Wheel Speed RR", "km/h"),
     ("Front Brake Slip", "%"),
     ("Rear Drive Slip", "%"),
+    ("Coast Flag", ""),
+    ("Brake Throttle Overlap", ""),
     ("Coolant Temp", "C"),
     ("Engine Load", "%"),
     ("Intake Temp", "C"),
     ("Battery Volt", "V"),
     ("Timing Adv", "deg"),
     ("Fuel Level", "%"),
+    ("Throttle Blade", "%"),
+    ("Manifold Pressure", "kPa"),
+    ("MAF Air Flow", "g/s"),
+    ("Short Fuel Trim", "%"),
+    ("Long Fuel Trim", "%"),
+    ("Commanded Lambda", ""),
+    ("Catalyst Temp", "C"),
+    ("Ambient Temp", "C"),
+    ("Baro Pressure", "kPa"),
+    ("Oil Temp", "C"),
     ("GPS Speed", "km/h"),
     ("GPS Lat", "deg"),
     ("GPS Long", "deg"),
@@ -334,6 +347,12 @@ class CANSessionManager:
                         os.fsync(self.csv_file.fileno())
                     except OSError:
                         pass
+                    if self.raw_file:
+                        try:
+                            self.raw_file.flush()
+                            os.fsync(self.raw_file.fileno())
+                        except OSError:
+                            pass
                     self._last_fsync = now_m
 
 
@@ -400,8 +419,80 @@ def run_logger(args: argparse.Namespace) -> Optional[Path]:
     print(f"[*] Logs Directory: {logs_dir}")
     print("=" * 74)
 
-    backend.connect()
+    def _dbg_log(msg: str) -> None:
+        if HAS_WEB_SERVER and not args.no_web:
+            telemetry_server.push_debug_log(msg)
+
+    if HAS_WEB_SERVER and not args.no_web:
+        with telemetry_server.telemetry_lock:
+            telemetry_server.debug_state.update({
+                "backend": backend.name,
+                "bus": args.bus,
+                "port": args.port if args.backend == "elm327" else args.iface,
+                "can_connected": False,
+                "can_status": "Connecting...",
+                "last_error": "",
+            })
+        _dbg_log(f"[*] Starting PiDAQ ({backend.name}, {args.bus.upper()}-CAN, target {target_hz} Hz)")
+
+    # Keep HTTP debug/cockpit dashboard alive while waiting for USB CAN cable / ignition
+    if args.backend == "replay":
+        backend.connect()
+    else:
+        while RUNNING:
+            try:
+                backend.connect()
+                break
+            except Exception as exc:
+                err_str = str(exc)
+                print(f"[-] CAN connect waiting: {err_str}")
+                if HAS_WEB_SERVER and not args.no_web:
+                    gps_alive = (time.time() - gps.last_update) < 3.5
+                    with telemetry_server.telemetry_lock:
+                        telemetry_server.debug_state.update({
+                            "can_connected": False,
+                            "can_status": "Waiting for CAN adapter...",
+                            "last_error": err_str,
+                        })
+                        telemetry_server.latest_telemetry.update({
+                            "timestamp": time.time(),
+                            "is_recording": False,
+                            "gps_fix": gps.fix_valid and gps_alive,
+                            "gps_alive": gps_alive,
+                            "sats": gps.sats,
+                            "lat": round(gps.lat, 7),
+                            "lon": round(gps.lon, 7),
+                            "alt": round(gps.altitude, 1),
+                            "gps_speed": round(gps.speed_kmh * 0.621371, 1),
+                            "heading": round(gps.heading, 1),
+                        })
+                    _dbg_log(f"[-] {err_str}")
+                for _ in range(25):
+                    if not RUNNING:
+                        break
+                    time.sleep(0.1)
+        if not RUNNING:
+            return None
+
+    if HAS_WEB_SERVER and not args.no_web:
+        chip = getattr(backend, "chip_id", backend.name)
+        baud = getattr(backend, "active_baud", 0)
+        with telemetry_server.telemetry_lock:
+            telemetry_server.debug_state.update({
+                "can_connected": True,
+                "can_status": f"Connected ({args.bus.upper()}-CAN)",
+                "chip_id": chip,
+                "uart_baud": baud,
+                "last_error": "",
+            })
+        _dbg_log(f"[+] Connected {chip} on {args.port if args.backend == 'elm327' else args.iface} @ {baud} baud")
+
     session_mgr.start_session()
+    if session_mgr.csv_path:
+        _dbg_log(f"[+] Recording session: {session_mgr.csv_path.name}")
+
+    can_frame_stats = {}
+    loop_rate_window = []
 
     current_lap = 1
     lap_start_time = time.time()
@@ -428,6 +519,15 @@ def run_logger(args: argparse.Namespace) -> Optional[Path]:
             for f in frames:
                 decoder.decode_frame(f.arb_id, f.data, f.timestamp)
                 frame_ts = f.timestamp
+                if HAS_WEB_SERVER and not args.no_web:
+                    id_key = f"0x{f.arb_id:03X}"
+                    st_f = can_frame_stats.get(id_key)
+                    if st_f is None:
+                        st_f = {"count": 0, "first_ts": f.timestamp, "last_ts": f.timestamp, "hex": ""}
+                        can_frame_stats[id_key] = st_f
+                    st_f["count"] += 1
+                    st_f["last_ts"] = f.timestamp
+                    st_f["hex"] = f.data.hex(" ").upper()
                 if args.raw_can:
                     session_mgr.write_raw_frame(f.timestamp, backend.name, f.arb_id, f.data)
 
@@ -502,15 +602,21 @@ def run_logger(args: argparse.Namespace) -> Optional[Path]:
                     in_gate_zone = False
 
             if session_mgr.is_recording:
+                coast_flag = 1 if (effective_speed > 10.0 and s.throttle_pct < 5.0 and s.brake_pressure_pct < 2.0) else 0
+                overlap_flag = 1 if (s.throttle_pct > 5.0 and s.brake_pressure_pct > 2.0) else 0
                 row = (
                     f"{sess_dur:.4f},{s.rpm:.1f},{effective_speed:.2f},{s.throttle_pct:.1f},"
                     f"{s.brake_pressure_pct:.1f},{s.brake_pressure_raw},{s.brake_switch},"
                     f"{s.steering_deg:.2f},{s.steering_rate_dps:.1f},{s.gear},"
-                    f"{s.lat_g:.3f},{s.long_g:.3f},{s.yaw_rate_dps:.2f},"
+                    f"{s.lat_g:.3f},{s.long_g:.3f},{s.resultant_g:.3f},{s.yaw_rate_dps:.2f},"
                     f"{s.wheel_fl_kmh:.2f},{s.wheel_fr_kmh:.2f},{s.wheel_rl_kmh:.2f},{s.wheel_rr_kmh:.2f},"
                     f"{s.front_brake_slip_pct:.1f},{s.rear_drive_slip_pct:.1f},"
+                    f"{coast_flag},{overlap_flag},"
                     f"{s.coolant_c:.1f},{s.engine_load_pct:.1f},{s.intake_temp_c:.1f},"
                     f"{s.battery_v:.2f},{s.timing_adv_deg:.1f},{s.fuel_level_pct:.1f},"
+                    f"{s.throttle_blade_pct:.1f},{s.map_kpa:.1f},{s.maf_gps:.2f},"
+                    f"{s.stft_b1_pct:.2f},{s.ltft_b1_pct:.2f},{s.lambda_cmd:.4f},"
+                    f"{s.cat_temp_c:.1f},{s.ambient_temp_c:.1f},{s.baro_kpa:.1f},{s.oil_temp_c:.1f},"
                     f"{gps.speed_kmh:.2f},{gps.lat:.7f},{gps.lon:.7f},{gps.altitude:.1f},"
                     f"{gps.heading:.1f},{gps.sats},{current_lap},{current_lap_time:.2f},"
                     f"{total_lap_distance:.1f},{beacon}\n"
@@ -521,7 +627,31 @@ def run_logger(args: argparse.Namespace) -> Optional[Path]:
             if HAS_WEB_SERVER and not args.no_web:
                 gps_alive = (time.time() - gps.last_update) < 3.5
                 m_s, s_s = int(sess_dur // 60), int(sess_dur % 60)
+                coast_flag_live = 1 if (effective_speed > 10.0 and s.throttle_pct < 5.0 and s.brake_pressure_pct < 2.0) else 0
+                overlap_flag_live = 1 if (s.throttle_pct > 5.0 and s.brake_pressure_pct > 2.0) else 0
+                now_mono = time.monotonic()
+                loop_rate_window.append(now_mono)
+                while len(loop_rate_window) > 60 or (loop_rate_window and now_mono - loop_rate_window[0] > 3.0):
+                    loop_rate_window.pop(0)
+                live_hz = (len(loop_rate_window) - 1) / max(0.2, loop_rate_window[-1] - loop_rate_window[0]) if len(loop_rate_window) >= 2 else 0.0
                 try:
+                    csv_sz = session_mgr.csv_path.stat().st_size if (session_mgr.csv_path and session_mgr.csv_path.exists()) else 0
+                    raw_p = (
+                        session_mgr.logs_dir / session_mgr.csv_path.name.replace("_hscan_motec.csv", "_raw.log")
+                        if session_mgr.csv_path
+                        else None
+                    )
+                    raw_sz = raw_p.stat().st_size if (raw_p and raw_p.exists()) else 0
+                    snap_frames = {}
+                    now_wall = time.time()
+                    for k_id, st_f in can_frame_stats.items():
+                        span = max(0.5, st_f["last_ts"] - st_f["first_ts"])
+                        snap_frames[k_id] = {
+                            "count": st_f["count"],
+                            "hz": round(st_f["count"] / span, 1) if st_f["count"] > 1 else 0.0,
+                            "hex": st_f["hex"],
+                            "age_s": round(max(0.0, now_wall - st_f["last_ts"]), 1),
+                        }
                     with telemetry_server.telemetry_lock:
                         telemetry_server.latest_telemetry.update({
                             "timestamp": now,
@@ -529,22 +659,38 @@ def run_logger(args: argparse.Namespace) -> Optional[Path]:
                             "speed": round(effective_speed * 0.621371, 1),
                             "speed_kmh": round(effective_speed, 1),
                             "throttle": round(s.throttle_pct, 1),
+                            "throttle_blade": round(s.throttle_blade_pct, 1),
                             "engine_load": round(s.engine_load_pct, 1),
                             "brake_pressure": round(s.brake_pressure_pct, 1),
+                            "brake_raw": int(s.brake_pressure_raw),
                             "brake_switch": s.brake_switch,
                             "steering": round(s.steering_deg, 1),
+                            "steering_rate": round(s.steering_rate_dps, 1),
                             "gear": s.gear,
                             "fl": round(s.wheel_fl_kmh, 1),
                             "fr": round(s.wheel_fr_kmh, 1),
                             "rl": round(s.wheel_rl_kmh, 1),
                             "rr": round(s.wheel_rr_kmh, 1),
+                            "front_brake_slip": round(s.front_brake_slip_pct, 1),
+                            "rear_drive_slip": round(s.rear_drive_slip_pct, 1),
+                            "coast_flag": coast_flag_live,
+                            "brake_throttle_overlap": overlap_flag_live,
                             "lat_g": round(s.lat_g, 2),
                             "long_g": round(s.long_g, 2),
                             "resultant_g": round(s.resultant_g, 2),
                             "peak_lat_g": round(peak_lat_g, 2),
                             "yaw": round(s.yaw_rate_dps, 1),
                             "coolant_temp": round(s.coolant_c, 1),
+                            "oil_temp": round(s.oil_temp_c, 1),
                             "intake_temp": round(s.intake_temp_c, 1),
+                            "ambient_temp": round(s.ambient_temp_c, 1),
+                            "cat_temp": round(s.cat_temp_c, 1),
+                            "map_kpa": round(s.map_kpa, 1),
+                            "maf_gps": round(s.maf_gps, 2),
+                            "baro_kpa": round(s.baro_kpa, 1),
+                            "stft_b1": round(s.stft_b1_pct, 2),
+                            "ltft_b1": round(s.ltft_b1_pct, 2),
+                            "lambda_cmd": round(s.lambda_cmd, 4),
                             "timing_adv": round(s.timing_adv_deg, 1),
                             "fuel_level": round(s.fuel_level_pct, 1),
                             "battery_v": round(s.battery_v, 2),
@@ -566,6 +712,16 @@ def run_logger(args: argparse.Namespace) -> Optional[Path]:
                             "session_records": session_mgr.record_count,
                             "gopro_recording": gopro.is_recording if gopro else False,
                             "gopro_connected": gopro.is_connected if gopro else False,
+                        })
+                        telemetry_server.debug_state.update({
+                            "loop_hz": round(live_hz, 1),
+                            "overflow_count": getattr(backend, "overflow_count", 0),
+                            "csv_file": session_mgr.csv_path.name if session_mgr.csv_path else "",
+                            "csv_bytes": csv_sz,
+                            "raw_file": raw_p.name if (raw_p and raw_p.exists()) else "",
+                            "raw_bytes": raw_sz,
+                            "can_frames": snap_frames,
+                            "obd_disabled": sorted(getattr(backend, "_obd_disabled", set())),
                         })
                 except Exception:
                     pass
@@ -603,7 +759,7 @@ def run_logger(args: argparse.Namespace) -> Optional[Path]:
                 )
     finally:
         saved_csv = session_mgr.csv_path
-        session_mgr.stop_session(wait_for_export=(args.backend == "replay"))
+        session_mgr.stop_session(wait_for_export=True)
         backend.close()
         if udp_sock:
             udp_sock.close()

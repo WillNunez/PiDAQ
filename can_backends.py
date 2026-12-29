@@ -38,6 +38,8 @@ from nd2_dbc import (
     HS_CAN_FAST_IDS,
     HS_CAN_MEDIUM_IDS,
     HS_CAN_SLOW_IDS,
+    ID_WHEEL_SPEEDS,
+    ID_WHEEL_SPEEDS_ALT,
     parse_elm_can_line,
 )
 
@@ -124,6 +126,8 @@ class ELM327FilteredBackend(CANBackendBase):
         self._tick = 0
         self._last_obd_poll = 0.0
         self._obd_idx = 0
+        self._obd_miss_counts: Dict[str, int] = {}
+        self._obd_disabled: set = set()
         self._current_filter: Optional[int] = None
         self._in_can_mode = False
 
@@ -350,6 +354,11 @@ class ELM327FilteredBackend(CANBackendBase):
 
         frames: List[CANFrame] = []
         for arb_id in ids_this_tick:
+            # Skip redundant wheel-speed ID once the primary or alt ID is confirmed live
+            if arb_id == ID_WHEEL_SPEEDS_ALT and self.capture_counts.get(ID_WHEEL_SPEEDS, 0) > 0:
+                continue
+            if arb_id == ID_WHEEL_SPEEDS and self.capture_counts.get(ID_WHEEL_SPEEDS_ALT, 0) > 0:
+                continue
             # Back off on IDs that missed 8+ consecutive times (re-probe every 50 ticks)
             if arb_id in self._disabled_ids and (self._tick % 50 != 0):
                 continue
@@ -362,19 +371,63 @@ class ELM327FilteredBackend(CANBackendBase):
 
         return frames
 
+    # Slow OBD-II Mode 01 rotation: (cmd, pid_hex, n_bytes, state_key, decode_fn)
+    OBD_SLOW_PIDS: List[Tuple[str, str, int, str, object]] = [
+        ("010F", "0F", 1, "intake_temp_c", lambda b: float(b[0] - 40)),
+        ("0104", "04", 1, "engine_load_pct", lambda b: b[0] * 100.0 / 255.0),
+        ("010E", "0E", 1, "timing_adv_deg", lambda b: (b[0] - 128) / 2.0),
+        ("012F", "2F", 1, "fuel_level_pct", lambda b: b[0] * 100.0 / 255.0),
+        ("0111", "11", 1, "throttle_blade_pct", lambda b: b[0] * 100.0 / 255.0),
+        ("010B", "0B", 1, "map_kpa", lambda b: float(b[0])),
+        ("0110", "10", 2, "maf_gps", lambda b: ((b[0] << 8) | b[1]) / 100.0),
+        ("0106", "06", 1, "stft_b1_pct", lambda b: (b[0] - 128) * 100.0 / 128.0),
+        ("0107", "07", 1, "ltft_b1_pct", lambda b: (b[0] - 128) * 100.0 / 128.0),
+        ("0144", "44", 2, "lambda_cmd", lambda b: ((b[0] << 8) | b[1]) * 2.0 / 65536.0),
+        ("013C", "3C", 2, "cat_temp_c", lambda b: (((b[0] << 8) | b[1]) / 10.0) - 40.0),
+        ("0146", "46", 1, "ambient_temp_c", lambda b: float(b[0] - 40)),
+        ("0133", "33", 1, "baro_kpa", lambda b: float(b[0])),
+        ("0105", "05", 1, "coolant_c", lambda b: float(b[0] - 40)),
+        ("015C", "5C", 1, "oil_temp_c", lambda b: float(b[0] - 40)),
+    ]
+
+    @staticmethod
+    def _parse_obd_response(raw: str, pid_hex: str, n_bytes: int) -> Optional[List[int]]:
+        """Extract `n_bytes` payload bytes following `41 <pid_hex>` in an OBD-II Mode 01 reply."""
+        tokens = [t.upper() for t in raw.replace("\r", " ").replace("\n", " ").split() if len(t) == 2]
+        for i in range(len(tokens) - 1):
+            if tokens[i] == "41" and tokens[i + 1] == pid_hex:
+                payload_tokens = tokens[i + 2 : i + 2 + n_bytes]
+                if len(payload_tokens) == n_bytes:
+                    try:
+                        return [int(t, 16) for t in payload_tokens]
+                    except ValueError:
+                        return None
+        return None
+
     def query_obd_slow(self) -> Dict[str, float]:
         """
-        Query one slow standard OBD-II parameter (Battery V, IAT, Engine Load, Timing, Fuel)
-        every ~2.0s without noticeably affecting CAN sample rate.
+        Query one slow standard OBD-II parameter (Battery V + 15 Mode 01 engine-health PIDs)
+        every ~2.0s without noticeably affecting HS-CAN sample rate.
+        Unsupported PIDs (3 consecutive misses) are automatically skipped.
         """
         now = time.monotonic()
         if now - self._last_obd_poll < 2.0 or not self.ser or not self.ser.is_open:
             return {}
         self._last_obd_poll = now
-        self._obd_idx = (self._obd_idx + 1) % 5
+
+        total_slots = 1 + len(self.OBD_SLOW_PIDS)
+        slot = self._obd_idx % total_slots
+        self._obd_idx += 1
+
+        # Advance past disabled PIDs so we don't waste a 2s window
+        checked = 0
+        while slot > 0 and self.OBD_SLOW_PIDS[slot - 1][0] in self._obd_disabled and checked < total_slots:
+            slot = self._obd_idx % total_slots
+            self._obd_idx += 1
+            checked += 1
 
         result: Dict[str, float] = {}
-        if self._obd_idx == 0:
+        if slot == 0:
             # ATRV works directly without changing CAN formatting!
             raw = self._send_at("ATRV", 0.12)
             cleaned = "".join(c for c in raw if c.isdigit() or c == ".")
@@ -391,6 +444,8 @@ class ELM327FilteredBackend(CANBackendBase):
         if self.bus != "hs":
             return result
 
+        cmd, pid_hex, n_bytes, key, fn = self.OBD_SLOW_PIDS[slot - 1]
+
         # Temporarily restore ISO-TP formatting & clear filter for one fast PID query
         self._send_at("ATCRA", 0.06)
         self._send_at("ATCAF1", 0.06)
@@ -398,22 +453,19 @@ class ELM327FilteredBackend(CANBackendBase):
         self._send_at("ATS1", 0.06)
         self._in_can_mode = False
 
-        pid_map = {
-            1: ("010F", "0F", "intake_temp_c", lambda b: float(b - 40)),
-            2: ("0104", "04", "engine_load_pct", lambda b: b * 100.0 / 255.0),
-            3: ("010E", "0E", "timing_adv_deg", lambda b: (b - 128) / 2.0),
-            4: ("012F", "2F", "fuel_level_pct", lambda b: b * 100.0 / 255.0),
-        }
-        cmd, pid_hex, key, fn = pid_map[self._obd_idx]
         raw = self._send_at(cmd, 0.18)
-        tokens = [t.upper() for t in raw.split() if len(t) == 2]
-        if pid_hex in tokens:
-            idx = tokens.index(pid_hex)
-            if idx + 1 < len(tokens):
-                try:
-                    result[key] = fn(int(tokens[idx + 1], 16))
-                except ValueError:
-                    pass
+        data_bytes = self._parse_obd_response(raw, pid_hex, n_bytes)
+        if data_bytes is not None:
+            try:
+                result[key] = float(fn(data_bytes))
+                self._obd_miss_counts[cmd] = 0
+            except Exception:
+                pass
+        else:
+            misses = self._obd_miss_counts.get(cmd, 0) + 1
+            self._obd_miss_counts[cmd] = misses
+            if misses >= 3:
+                self._obd_disabled.add(cmd)
 
         # Restore raw CAN monitor settings
         self._configure_bus_protocol()

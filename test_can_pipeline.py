@@ -21,6 +21,7 @@ from pathlib import Path
 
 import numpy as np
 
+from can_backends import ELM327FilteredBackend
 from can_logger import run_logger
 from convert_csv_to_ld import convert_csv_to_motec_ld
 from ldparser import ldData
@@ -142,6 +143,19 @@ class TestND2Decoder(unittest.TestCase):
         self.assertIsNone(parse_elm_can_line("STOPPED"))
         self.assertIsNone(parse_elm_can_line("NO DATA"))
         self.assertIsNone(parse_elm_can_line("OK"))
+
+    def test_obd_slow_pid_parser(self):
+        # 2-byte MAF (0110): 0x0B 0xB8 = 3000 -> 30.00 g/s
+        b_maf = ELM327FilteredBackend._parse_obd_response("41 10 0B B8 >", "10", 2)
+        self.assertEqual(b_maf, [0x0B, 0xB8])
+        # 2-byte Commanded Lambda (0144): 0x80 0x00 = 32768 -> 1.000 lambda
+        b_lam = ELM327FilteredBackend._parse_obd_response("41 44 80 00 >", "44", 2)
+        self.assertEqual(b_lam, [0x80, 0x00])
+        # 1-byte Coolant (0105): 0x82 = 130 -> 90 C
+        b_ect = ELM327FilteredBackend._parse_obd_response("41 05 82 >", "05", 1)
+        self.assertEqual(b_ect, [0x82])
+        # Reject NO DATA
+        self.assertIsNone(ELM327FilteredBackend._parse_obd_response("NO DATA >", "5C", 1))
 
 
 class TestMoTeCExporterRoundTrip(unittest.TestCase):

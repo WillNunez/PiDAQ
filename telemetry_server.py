@@ -79,10 +79,58 @@ latest_telemetry = {
     "session_records": 0,
     # GoPro Camera Status
     "gopro_recording": False,
-    "gopro_connected": False
+    "gopro_connected": False,
+    # Extended OBD-II & Driver Coaching Channels
+    "brake_raw": 0,
+    "steering_rate": 0.0,
+    "front_brake_slip": 0.0,
+    "rear_drive_slip": 0.0,
+    "coast_flag": 0,
+    "brake_throttle_overlap": 0,
+    "throttle_blade": 0.0,
+    "map_kpa": 0.0,
+    "maf_gps": 0.0,
+    "stft_b1": 0.0,
+    "ltft_b1": 0.0,
+    "lambda_cmd": 1.0,
+    "cat_temp": 0.0,
+    "baro_kpa": 101.0,
 }
+
+# Live diagnostics & raw CAN inspector state for /debug and /api/debug
+debug_state = {
+    "started_at": time.time(),
+    "backend": "unknown",
+    "bus": "hs",
+    "port": "/dev/ttyUSB0",
+    "can_connected": False,
+    "can_status": "Initializing...",
+    "chip_id": "",
+    "uart_baud": 0,
+    "overflow_count": 0,
+    "loop_hz": 0.0,
+    "last_error": "",
+    "csv_file": "",
+    "csv_bytes": 0,
+    "raw_file": "",
+    "raw_bytes": 0,
+    "can_frames": {},
+    "obd_disabled": [],
+    "log_lines": [],
+}
+
 telemetry_lock = threading.Lock()
 record_toggle_callback = None
+
+
+def push_debug_log(msg: str) -> None:
+    ts = datetime.now().strftime("%H:%M:%S")
+    entry = f"[{ts}] {msg}"
+    with telemetry_lock:
+        logs = debug_state["log_lines"]
+        logs.append(entry)
+        if len(logs) > 80:
+            del logs[:-80]
 
 
 def register_record_callback(cb):
@@ -974,6 +1022,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
       <button class="race-badge" id="btnFullscreen" onclick="toggleFullscreen()" style="background:#1e293b; border-color:#06b6d4; color:#67e8f9; cursor:pointer;">⛶ FULLSCREEN</button>
       <!-- Navigation Links -->
       <a href="/channels" class="race-badge" style="background:#1e293b; border-color:#475569; color:#67e8f9;">📊 ALL CHANNELS</a>
+      <a href="/debug" class="race-badge" style="background:#1e293b; border-color:#475569; color:#fbbf24;">🔧 DEBUG</a>
       <a href="/motec" class="race-badge" style="background:#1e293b; border-color:#475569; color:#f8fafc;">📁 MOTEC DAQ</a>
     </div>
   </div>
@@ -1737,6 +1786,7 @@ CHANNELS_HTML_PAGE = """<!DOCTYPE html>
     </div>
     <div class="nav-links">
       <a href="/" class="nav-btn">&larr; 🏎 LIVE COCKPIT</a>
+      <a href="/debug" class="nav-btn" style="color:#fbbf24;">🔧 DEBUG</a>
       <a href="/motec" class="nav-btn">📁 MOTEC DAQ</a>
     </div>
   </div>
@@ -1978,6 +2028,7 @@ MOTEC_HTML_PORTAL = """<!DOCTYPE html>
     <div style="display:flex; gap:10px; align-items:center;">
       <a href="/" class="btn" style="background:#334155;">&larr; LIVE CLUSTER</a>
       <a href="/channels" class="btn" style="background:#0891b2;">📊 ALL CHANNELS</a>
+      <a href="/debug" class="btn" style="background:#d97706;">🔧 DEBUG</a>
       <a href="/api/motec/zip" class="btn btn-zip">&#128229; OFFLOAD ALL (.ZIP)</a>
     </div>
   </div>
@@ -2032,6 +2083,312 @@ MOTEC_HTML_PORTAL = """<!DOCTYPE html>
           `;
         }).join('');
       });
+  </script>
+</body>
+</html>
+"""
+
+DEBUG_HTML_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PiDAQ // Live CAN &amp; Telemetry Debugger</title>
+  <style>
+    :root { --bg:#0b0e14; --card:#131722; --bdr:#1e293b; --txt:#e2e8f0; --muted:#94a3b8; --green:#22c55e; --amber:#f59e0b; --red:#ef4444; --cyan:#38bdf8; }
+    * { box-sizing: border-box; }
+    body { margin:0; padding:18px; background:var(--bg); color:var(--txt); font-family:"Segoe UI",-apple-system,sans-serif; font-size:13px; }
+    .topbar { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; border-bottom:2px solid #f59e0b; padding-bottom:12px; margin-bottom:16px; }
+    h1 { margin:0; font-size:20px; font-weight:800; letter-spacing:0.6px; color:#fff; }
+    .sub { font-size:12px; color:var(--muted); margin-top:3px; }
+    .nav { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+    .btn { display:inline-flex; align-items:center; gap:5px; padding:6px 12px; border-radius:5px; background:#334155; color:#fff; text-decoration:none; font-size:12px; font-weight:700; border:none; cursor:pointer; }
+    .btn:hover { filter:brightness(1.15); }
+    .btn-amber { background:#d97706; }
+    .btn-cyan { background:#0891b2; }
+    .btn-green { background:#059669; }
+    .status-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:12px; margin-bottom:16px; }
+    .stat-card { background:var(--card); border:1px solid var(--bdr); border-radius:8px; padding:12px 14px; }
+    .stat-label { font-size:11px; text-transform:uppercase; color:var(--muted); font-weight:700; letter-spacing:0.5px; }
+    .stat-val { font-size:17px; font-weight:800; margin-top:4px; color:#fff; word-break:break-word; }
+    .stat-sub { font-size:11px; color:var(--muted); margin-top:4px; font-family:Consolas,monospace; }
+    .badge { display:inline-block; padding:2px 8px; border-radius:4px; font-size:11px; font-weight:800; letter-spacing:0.4px; }
+    .ok { background:#14532d; color:#86efac; }
+    .warn { background:#78350f; color:#fde68a; }
+    .err { background:#7f1d1d; color:#fca5a5; }
+    .card { background:var(--card); border:1px solid var(--bdr); border-radius:8px; padding:14px; margin-bottom:16px; }
+    .card h2 { margin:0 0 10px 0; font-size:13px; text-transform:uppercase; letter-spacing:0.6px; color:var(--cyan); display:flex; justify-content:space-between; align-items:center; }
+    table { width:100%; border-collapse:collapse; }
+    th, td { text-align:left; padding:7px 10px; border-bottom:1px solid #1e293b; }
+    th { color:var(--muted); font-size:11px; text-transform:uppercase; font-weight:700; }
+    .mono { font-family:Consolas,"SFMono-Regular",monospace; }
+    .hex { font-family:Consolas,monospace; color:#a5f3fc; font-weight:700; letter-spacing:0.8px; }
+    .chan-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:14px; margin-bottom:16px; }
+    .kv { display:flex; justify-content:space-between; padding:5px 0; border-bottom:1px solid rgba(255,255,255,0.05); }
+    .kv:last-child { border-bottom:none; }
+    .kv .k { color:var(--muted); }
+    .kv .v { font-family:Consolas,monospace; font-weight:700; color:#fff; }
+    .console { background:#06080d; border:1px solid #1e293b; border-radius:6px; padding:10px 12px; font-family:Consolas,monospace; font-size:12px; line-height:1.5; max-height:220px; overflow-y:auto; white-space:pre-wrap; color:#cbd5e1; }
+    .log-err { color:#fca5a5; }
+    .log-ok { color:#86efac; }
+    .err-banner { background:#450a0a; border:1px solid #dc2626; color:#fecaca; padding:10px 14px; border-radius:6px; margin-bottom:14px; font-family:Consolas,monospace; font-size:12px; display:none; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div>
+      <h1>&#128295; PiDAQ LIVE DEBUG &amp; CAN INSPECTOR</h1>
+      <div class="sub">WILL NUNEZ RACING // MAZDA MX-5 ND-2 // 47-CHANNEL HS-CAN + OBD-II + GPS MONITOR</div>
+    </div>
+    <div class="nav">
+      <a href="/" class="btn">&larr; LIVE CLUSTER</a>
+      <a href="/channels" class="btn btn-cyan">ALL CHANNELS</a>
+      <a href="/motec" class="btn btn-green">MOTEC FILES</a>
+      <button id="pauseBtn" class="btn btn-amber" onclick="togglePause()">PAUSE</button>
+      <button class="btn" onclick="copySnapshot()">COPY JSON</button>
+    </div>
+  </div>
+
+  <div id="errBanner" class="err-banner"></div>
+
+  <div class="status-grid">
+    <div class="stat-card">
+      <div class="stat-label">CAN Adapter Link</div>
+      <div id="canBadge" class="stat-val"><span class="badge warn">CONNECTING...</span></div>
+      <div id="canMeta" class="stat-sub">--</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Logging &amp; Sample Rate</div>
+      <div id="recBadge" class="stat-val">--</div>
+      <div id="recMeta" class="stat-sub">--</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">USB &amp; Hardware Ports</div>
+      <div id="usbBadge" class="stat-val">--</div>
+      <div id="usbMeta" class="stat-sub">--</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">GPS Receiver (/dev/serial0)</div>
+      <div id="gpsBadge" class="stat-val">--</div>
+      <div id="gpsMeta" class="stat-sub">--</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>
+      <span>Raw HS-CAN Arbitration IDs (Live Hex)</span>
+      <span id="overflowTag" class="mono" style="font-size:11px; color:#94a3b8;">Overflows: 0</span>
+    </h2>
+    <table>
+      <thead>
+        <tr>
+          <th>CAN ID</th>
+          <th>Status</th>
+          <th>Frames</th>
+          <th>Est Hz</th>
+          <th>Latest Raw Hex</th>
+          <th>Signal Role</th>
+        </tr>
+      </thead>
+      <tbody id="canBody">
+        <tr><td colspan="6" style="color:#64748b;">Waiting for telemetry...</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="chan-grid">
+    <div class="card" style="margin-bottom:0;">
+      <h2><span>Driver Controls (HS-CAN)</span></h2>
+      <div id="chDriver"></div>
+    </div>
+    <div class="card" style="margin-bottom:0;">
+      <h2><span>Chassis &amp; 4-Wheel Speeds</span></h2>
+      <div id="chChassis"></div>
+    </div>
+    <div class="card" style="margin-bottom:0;">
+      <h2><span>Engine Health (OBD-II Slow)</span><span id="obdSkipTag" class="mono" style="font-size:10px; color:#94a3b8;"></span></h2>
+      <div id="chEngine"></div>
+    </div>
+    <div class="card" style="margin-bottom:0;">
+      <h2><span>GPS &amp; Lap Timing</span></h2>
+      <div id="chGps"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2><span>Live Logger Event Console</span><span id="pollClock" class="mono" style="font-size:11px; color:#94a3b8;">--</span></h2>
+    <div id="logConsole" class="console">Connecting to /api/debug ...</div>
+  </div>
+
+  <script>
+    const CAN_ROLES = {
+      "0x202": "Powertrain (RPM, Vehicle Speed, Accel Pedal)",
+      "0x086": "EPS Steering Wheel Angle",
+      "0x078": "DSC Brake Pressure + Long G / Yaw",
+      "0x079": "DSC Lateral G",
+      "0x215": "ABS 4-Wheel Speeds (ND2 Primary)",
+      "0x4B0": "ABS 4-Wheel Speeds (Alt / Legacy)",
+      "0x420": "Coolant Temp / Status"
+    };
+    let paused = false;
+    let lastData = null;
+
+    function togglePause() {
+      paused = !paused;
+      document.getElementById('pauseBtn').textContent = paused ? 'RESUME' : 'PAUSE';
+    }
+
+    function copySnapshot() {
+      if (!lastData) return;
+      navigator.clipboard.writeText(JSON.stringify(lastData, null, 2));
+      alert('Copied live debug JSON snapshot to clipboard.');
+    }
+
+    function fmtBytes(n) {
+      if (!n) return '0 B';
+      if (n < 1024) return n + ' B';
+      if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+      return (n / 1048576).toFixed(2) + ' MB';
+    }
+
+    function renderKV(elId, rows) {
+      document.getElementById(elId).innerHTML = rows.map(([k, v]) =>
+        `<div class="kv"><span class="k">${k}</span><span class="v">${v}</span></div>`
+      ).join('');
+    }
+
+    async function poll() {
+      if (paused) return;
+      try {
+        const res = await fetch('/api/debug', { cache: 'no-store' });
+        const data = await res.json();
+        lastData = data;
+        const t = data.telemetry || {};
+        const d = data.debug || {};
+
+        // Error banner
+        const eb = document.getElementById('errBanner');
+        if (d.last_error && !d.can_connected) {
+          eb.style.display = 'block';
+          eb.textContent = 'CAN LINK WAITING: ' + d.last_error;
+        } else {
+          eb.style.display = 'none';
+        }
+
+        // Card 1: CAN Link
+        document.getElementById('canBadge').innerHTML = d.can_connected
+          ? `<span class="badge ok">CONNECTED</span> <span style="font-size:14px;">${(d.bus||'hs').toUpperCase()}-CAN</span>`
+          : `<span class="badge warn">WAITING FOR CAR / USB</span>`;
+        document.getElementById('canMeta').textContent =
+          `${d.chip_id || d.backend || '--'} | ${d.port || '--'} @ ${d.uart_baud || 0} baud`;
+
+        // Card 2: Recording
+        document.getElementById('recBadge').innerHTML = t.is_recording
+          ? `<span class="badge ok">RECORDING</span> <span class="mono">${(d.loop_hz || 0).toFixed(1)} Hz</span>`
+          : `<span class="badge warn">STANDBY</span>`;
+        document.getElementById('recMeta').textContent =
+          `${d.csv_file || '(no session yet)'} (${t.session_records || 0} rows, CSV ${fmtBytes(d.csv_bytes)}, RAW ${fmtBytes(d.raw_bytes)})`;
+
+        // Card 3: USB ports
+        const ports = data.usb_ports || [];
+        document.getElementById('usbBadge').innerHTML = ports.length
+          ? `<span class="badge ok">${ports.join(', ')}</span>`
+          : `<span class="badge err">NO /dev/ttyUSB* FOUND</span>`;
+        document.getElementById('usbMeta').textContent =
+          `Uptime: ${Math.floor(data.uptime_s || 0)}s | GPS UART: ${data.gps_uart ? 'OK' : 'missing'}`;
+
+        // Card 4: GPS
+        const gpsOk = t.gps_fix && t.gps_alive;
+        document.getElementById('gpsBadge').innerHTML = gpsOk
+          ? `<span class="badge ok">LOCKED (${t.sats || 0} SATS)</span>`
+          : (t.gps_alive ? `<span class="badge warn">SEARCHING (${t.sats || 0} SATS)</span>` : `<span class="badge err">NO GPS DATA</span>`);
+        document.getElementById('gpsMeta').textContent =
+          `${(t.lat || 0).toFixed(6)}, ${(t.lon || 0).toFixed(6)} | ${(t.gps_speed || 0).toFixed(1)} mph`;
+
+        // CAN Table
+        document.getElementById('overflowTag').textContent = `Buffer Overflows: ${d.overflow_count || 0}`;
+        const frames = d.can_frames || {};
+        const allIds = Array.from(new Set([...Object.keys(CAN_ROLES), ...Object.keys(frames)]));
+        document.getElementById('canBody').innerHTML = allIds.map(id => {
+          const f = frames[id];
+          const live = f && f.age_s !== undefined && f.age_s < 3.0;
+          const badge = live ? '<span class="badge ok">LIVE</span>' : (f && f.count > 0 ? '<span class="badge warn">STALE</span>' : '<span class="badge" style="background:#1e293b;color:#64748b;">NONE</span>');
+          return `<tr>
+            <td class="mono" style="font-weight:800;color:#fff;">${id}</td>
+            <td>${badge}</td>
+            <td class="mono">${f ? f.count : 0}</td>
+            <td class="mono">${f ? (f.hz || 0).toFixed(1) : '0.0'} Hz</td>
+            <td class="hex">${f ? f.hex : '--'}</td>
+            <td style="color:#cbd5e1;">${CAN_ROLES[id] || 'Discovered CAN ID'}</td>
+          </tr>`;
+        }).join('');
+
+        // Channel Cards
+        renderKV('chDriver', [
+          ['Engine RPM', `${(t.rpm || 0).toFixed(0)} rpm`],
+          ['Ground Speed', `${(t.speed_kmh || 0).toFixed(1)} km/h (${(t.speed || 0).toFixed(1)} mph)`],
+          ['Gear (Calc)', `${t.gear ?? 0}`],
+          ['Accel Pedal (0x202)', `${(t.throttle || 0).toFixed(1)} %`],
+          ['Throttle Blade (0111)', `${(t.throttle_blade || 0).toFixed(1)} %`],
+          ['Brake Pressure', `${(t.brake_pressure || 0).toFixed(1)} % (raw ${t.brake_raw || 0}, sw ${t.brake_switch || 0})`],
+          ['Steering Angle', `${(t.steering || 0).toFixed(1)} deg (${(t.steering_rate || 0).toFixed(1)} deg/s)`],
+          ['Coast / Overlap', `Coast=${t.coast_flag || 0}  Overlap=${t.brake_throttle_overlap || 0}`],
+        ]);
+
+        renderKV('chChassis', [
+          ['G Force Lat', `${(t.lat_g || 0).toFixed(2)} G (peak ${(t.peak_lat_g || 0).toFixed(2)} G)`],
+          ['G Force Long', `${(t.long_g || 0).toFixed(2)} G`],
+          ['Resultant G', `${(t.resultant_g || 0).toFixed(2)} G`],
+          ['Yaw Rate', `${(t.yaw || 0).toFixed(1)} deg/s`],
+          ['Wheel FL / FR', `${(t.fl || 0).toFixed(1)} / ${(t.fr || 0).toFixed(1)} km/h`],
+          ['Wheel RL / RR', `${(t.rl || 0).toFixed(1)} / ${(t.rr || 0).toFixed(1)} km/h`],
+          ['Front Lockup Slip', `${(t.front_brake_slip || 0).toFixed(1)} %`],
+          ['Rear Drive Slip', `${(t.rear_drive_slip || 0).toFixed(1)} %`],
+        ]);
+
+        const skipped = d.obd_disabled || [];
+        document.getElementById('obdSkipTag').textContent = skipped.length ? `Auto-skipped: ${skipped.join(',')}` : '';
+        renderKV('chEngine', [
+          ['Coolant / Oil Temp', `${(t.coolant_temp || 0).toFixed(1)} C / ${(t.oil_temp || 0).toFixed(1)} C`],
+          ['Intake / Ambient Temp', `${(t.intake_temp || 0).toFixed(1)} C / ${(t.ambient_temp || 0).toFixed(1)} C`],
+          ['Catalyst Temp', `${(t.cat_temp || 0).toFixed(1)} C`],
+          ['Engine Load / Timing', `${(t.engine_load || 0).toFixed(1)} % / ${(t.timing_adv || 0).toFixed(1)} deg`],
+          ['MAP / Baro Pressure', `${(t.map_kpa || 0).toFixed(1)} / ${(t.baro_kpa || 0).toFixed(1)} kPa`],
+          ['MAF Air Flow', `${(t.maf_gps || 0).toFixed(2)} g/s`],
+          ['STFT / LTFT / Lambda', `${(t.stft_b1 || 0).toFixed(1)}% / ${(t.ltft_b1 || 0).toFixed(1)}% / ${(t.lambda_cmd || 0).toFixed(3)}`],
+          ['Battery / Fuel', `${(t.battery_v || 0).toFixed(2)} V / ${(t.fuel_level || 0).toFixed(1)} %`],
+        ]);
+
+        renderKV('chGps', [
+          ['Satellites / Fix', `${t.sats || 0} sats (${gpsOk ? 'FIX' : 'NO FIX'})`],
+          ['GPS Speed', `${(t.gps_speed || 0).toFixed(1)} mph`],
+          ['Latitude', `${(t.lat || 0).toFixed(7)}`],
+          ['Longitude', `${(t.lon || 0).toFixed(7)}`],
+          ['Altitude / Heading', `${(t.alt || 0).toFixed(1)} m / ${(t.heading || 0).toFixed(1)} deg`],
+          ['Lap / Lap Time', `Lap ${t.lap || 1} (${(t.lap_time || 0).toFixed(2)} s)`],
+          ['Session Time', `${t.session_time || '00:00'}`],
+          ['GoPro', `${t.gopro_recording ? 'REC' : (t.gopro_connected ? 'READY' : 'OFFLINE')}`],
+        ]);
+
+        // Console
+        const logs = d.log_lines || [];
+        const cons = document.getElementById('logConsole');
+        cons.innerHTML = logs.length
+          ? logs.map(l => {
+              const cls = (l.includes('Error') || l.includes('[-]') || l.includes('failed')) ? 'log-err' : (l.includes('[+]') ? 'log-ok' : '');
+              return `<div class="${cls}">${l.replace(/</g,'&lt;')}</div>`;
+            }).join('')
+          : '(no logger events yet)';
+        cons.scrollTop = cons.scrollHeight;
+        document.getElementById('pollClock').textContent = 'Updated ' + new Date().toLocaleTimeString();
+      } catch (e) {
+        document.getElementById('errBanner').style.display = 'block';
+        document.getElementById('errBanner').textContent = 'Lost connection to Pi web server: ' + e;
+      }
+    }
+
+    poll();
+    setInterval(poll, 250);
   </script>
 </body>
 </html>
@@ -2099,6 +2456,27 @@ class TelemetryHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
             self.wfile.write(CHANNELS_HTML_PAGE.encode("utf-8"))
+        elif url.path == "/debug" or url.path == "/debug/":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(DEBUG_HTML_PAGE.encode("utf-8"))
+        elif url.path == "/api/debug":
+            import glob as _glob
+            usb_ports = sorted(_glob.glob("/dev/ttyUSB*") + _glob.glob("/dev/ttyACM*"))
+            with telemetry_lock:
+                payload = json.dumps({
+                    "telemetry": dict(latest_telemetry),
+                    "debug": dict(debug_state),
+                    "usb_ports": usb_ports,
+                    "gps_uart": os.path.exists("/dev/serial0"),
+                    "uptime_s": round(time.time() - debug_state.get("started_at", time.time()), 1),
+                })
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(payload.encode("utf-8"))
         elif url.path == "/motec" or url.path == "/motec/":
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")

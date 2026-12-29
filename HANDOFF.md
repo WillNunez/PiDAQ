@@ -90,3 +90,10 @@ Verify and adjust based on actual output:
 2. **Driver-Coaching Derived Channels:** Export `Coast Flag` (`Throttle < 5%` & `Brake < 2%`), `Brake/Throttle Overlap`, and `Understeer Index` (steering angle vs actual yaw/lat-G) directly to `.ld` for instant i2 Pro review.
 3. **GoPro Video Sync for MoTeC i2 Pro:** Write the exact `GOPRO_SYNC_START` offset into `.ldx` / session metadata so GoPro MP4s align frame-accurately with MoTeC traces.
 4. **GPS Upgrade Path (Optional):** Consider upgrading the 1 Hz GP-20UP to a 10 Hz u-blox GNSS receiver so GPS Track Map, Line Comparison, and Live Lap Delta match HS-CAN fidelity.
+
+---
+
+## 5. Cross-Repo Validation Link (`Vehicle_Dynamics`)
+
+- See `VEHICLE_DYNAMICS_SYNC.md` for the shared telemetry validation contract with `C:\Users\wsnun\Documents\GitHub\Vehicle_Dynamics` (Milliken RCVD Skidpad, Moment Method YMD & `g-g` Simulator).
+- Key alignment for Step 2 (`probe_nd2_can.py --calibrate`): keep **Right turn = positive `Steering Angle`, positive `G Force Lat`, positive `Yaw Rate`** and **Acceleration = positive `G Force Long`** so PiDAQ `session_*_hscan_motec.csv` logs load directly into `Vehicle_Dynamics` with zero manual conversion.

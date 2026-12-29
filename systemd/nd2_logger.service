@@ -1,0 +1,17 @@
+[Unit]
+Description=Mazda ND-2 HS-CAN Track Telemetry & GPS Lap Logger
+After=multi-user.target
+
+[Service]
+Type=simple
+User=will_nunez
+WorkingDirectory=/home/will_nunez/Data_logger
+ExecStart=/usr/bin/python3 /home/will_nunez/Data_logger/can_logger.py --backend elm327 --bus hs --port /dev/ttyUSB0 --raw-can --quiet
+Restart=always
+RestartSec=3
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
