@@ -1,0 +1,60 @@
+{
+  "default_track_id": "streets_of_willow",
+  "tracks": [
+    {
+      "id": "streets_of_willow",
+      "name": "Streets of Willow",
+      "sf_lat": 34.872250,
+      "sf_lon": -118.263889,
+      "gate_radius_m": 18.0,
+      "min_lap_s": 45.0,
+      "detect_radius_m": 3000.0,
+      "cw_heading_deg": 90.0,
+      "ccw_heading_deg": 270.0
+    },
+    {
+      "id": "big_willow",
+      "name": "Big Willow",
+      "sf_lat": 34.869860,
+      "sf_lon": -118.263590,
+      "gate_radius_m": 20.0,
+      "min_lap_s": 55.0,
+      "detect_radius_m": 3000.0,
+      "cw_heading_deg": 270.0,
+      "ccw_heading_deg": 90.0
+    },
+    {
+      "id": "buttonwillow",
+      "name": "Buttonwillow Raceway",
+      "sf_lat": 35.492033,
+      "sf_lon": -119.546379,
+      "gate_radius_m": 22.0,
+      "min_lap_s": 75.0,
+      "detect_radius_m": 3500.0,
+      "cw_heading_deg": 180.0,
+      "ccw_heading_deg": 0.0
+    },
+    {
+      "id": "chuckwalla",
+      "name": "Chuckwalla Valley Raceway",
+      "sf_lat": 33.753610,
+      "sf_lon": -115.319720,
+      "gate_radius_m": 22.0,
+      "min_lap_s": 75.0,
+      "detect_radius_m": 3500.0,
+      "cw_heading_deg": 270.0,
+      "ccw_heading_deg": 90.0
+    },
+    {
+      "id": "laguna_seca",
+      "name": "Laguna Seca",
+      "sf_lat": 36.584700,
+      "sf_lon": -121.755200,
+      "gate_radius_m": 22.0,
+      "min_lap_s": 65.0,
+      "detect_radius_m": 3500.0,
+      "cw_heading_deg": null,
+      "ccw_heading_deg": 295.0
+    }
+  ]
+}

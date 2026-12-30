@@ -84,7 +84,7 @@ Validated directly against 4-wheel-speed turn kinematics (`(V_left - V_right)/tr
 - **50–100 Hz Hardware Upgrade:** Because the OBDMONSTER MS-327 tops out at `38,400 baud` (~4.8 Hz full-set HS-CAN), upgrading to a **Waveshare 2-CH Isolated CAN HAT** (~$35, simultaneous `can0` 500k HS-CAN + `can1` 125k MS-CAN) or **CANable 2.0 / Innomaker USB2CAN** (`can0`) unlocks 50–100 Hz lossless logging with zero decoder changes (`--backend socketcan`).
 
 ### Step 4 — Driver-Coaching & Track Workflow Polish
-1. **Graceful USB disconnect handling:** On Dec 29 at 14:49:27, `can_logger.py` exited with `OSError: [Errno 5]` when `/dev/ttyUSB0` glitched (systemd restarted it in 3s, splitting the session and leaving `144937` without auto-`.ld` export). Add automatic serial reconnect inside `can_logger.py` + auto-convert any orphaned `_hscan_motec.csv` files on boot!
-2. **Multi-track S/F gates (`tracks.json`):** Auto-detect track by GPS proximity (Streets of Willow CW/CCW, Big Willow, Buttonwillow, Chuckwalla, Laguna Seca).
-3. **GoPro video sync metadata:** Embed `GOPRO_SYNC_START` offset into `.ldx` for frame-accurate MoTeC i2 Pro video overlay.
-4. **10 Hz GPS upgrade (optional):** Upgrade 1 Hz GP-20UP to a 10 Hz u-blox GNSS receiver for sharper Track Maps and Lap Delta.
+1. [x] **Graceful USB disconnect handling & orphan CSV auto-export:** Added in-place serial reconnect inside `can_logger.py` (survives mid-drive `/dev/ttyUSB0` `Errno 5` glitches without splitting sessions) + background boot-time backfill (`convert_orphaned_csvs`) that auto-exports any `.csv` missing `.ld`/`.ldx`.
+2. [x] **Multi-track S/F gates (`tracks.json` + `tracks.py`):** Auto-detects SoCal/CA tracks by GPS proximity (Streets of Willow CW/CCW, Big Willow, Buttonwillow, Chuckwalla, Laguna Seca) with CW/CCW direction detection and automatic MoTeC `Venue` metadata.
+3. [x] **GoPro video sync metadata:** Captures sub-millisecond `gopro.start_recording()` offset (`GOPRO_SYNC_START`), persists to power-cut-safe `<session>_meta.json`, and embeds `<MarkerGroup Name="VideoSync">` + `<String Id="GOPRO_SYNC_START">` into `.ldx` for frame-accurate MoTeC i2 Pro video overlay.
+4. [ ] **10 Hz GPS upgrade (optional):** Upgrade 1 Hz GP-20UP to a 10 Hz u-blox GNSS receiver for sharper Track Maps and Lap Delta.

@@ -14,17 +14,20 @@ Verifies:
 """
 
 import argparse
+import json
 import math
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
-from can_backends import ELM327FilteredBackend
+from can_backends import CANBackendBase, CANFrame, ELM327FilteredBackend
 from can_logger import run_logger
-from convert_csv_to_ld import convert_csv_to_motec_ld
+from convert_csv_to_ld import convert_csv_to_motec_ld, convert_orphaned_csvs
 from ldparser import ldData
+from tracks import TrackDetector
 from nd2_dbc import (
     ID_BRAKE_IMU,
     ID_COOLANT,
@@ -249,6 +252,140 @@ class TestMoTeCExporterRoundTrip(unittest.TestCase):
                 ld = ldData.fromfile(str(ld_path))
                 self.assertAlmostEqual(float(ld["GPS Latitude"].data[0]), 34.874096, places=5)
                 self.assertAlmostEqual(float(ld["GPS Longitude"].data[0]), -118.257106, places=5)
+
+
+class TestStep4WorkflowFeatures(unittest.TestCase):
+    def test_multi_track_detection_and_direction(self):
+        det = TrackDetector()
+        # Near Laguna Seca S/F gate -> auto-detects Laguna Seca
+        beacon, trk, changed = det.update(36.584700, -121.755200, current_lap_time=10.0, heading_deg=295.0, speed_kmh=100.0)
+        self.assertEqual(beacon, 0)  # < min_lap_s (65s)
+        self.assertIsNotNone(trk)
+        self.assertEqual(trk.id, "laguna_seca")
+        self.assertTrue(changed)
+
+        # Leave gate, then cross again after min_lap_s -> fires beacon!
+        det.update(36.586000, -121.756000, current_lap_time=40.0, heading_deg=295.0, speed_kmh=110.0)
+        beacon2, _, _ = det.update(36.584705, -121.755205, current_lap_time=95.0, heading_deg=295.0, speed_kmh=120.0)
+        self.assertEqual(beacon2, 1)
+
+        # Willow Springs complex: Streets of Willow CCW heading (~270 deg)
+        det_sow = TrackDetector()
+        beacon_sow, trk_sow, _ = det_sow.update(34.872250, -118.263889, current_lap_time=80.0, heading_deg=272.0, speed_kmh=90.0)
+        self.assertEqual(beacon_sow, 1)
+        self.assertEqual(trk_sow.id, "streets_of_willow")
+        self.assertEqual(det_sow.venue_name, "Streets of Willow (CCW)")
+
+    def test_orphan_csv_backfill_and_gopro_ldx_sync(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            csv_path = tmp_dir / "session_20261229_150000_hscan_motec.csv"
+            csv_path.write_text(
+                '"Format","MoTeC CSV File"\n'
+                '"Venue","Streets of Willow"\n'
+                '"Vehicle","Mazda MX-5 ND2"\n'
+                '"Driver","Will Nunez"\n'
+                '"Device","PiDAQ HS-CAN + GPS"\n'
+                '"Comment","ND-2 HS-CAN Driver Telemetry"\n'
+                '"Log Date","29/12/2026"\n'
+                '"Log Time","15:00:00"\n'
+                '"Sample Rate","10"\n'
+                '"Range","All"\n\n'
+                '"Time","Engine RPM","Ground Speed","Throttle Pos","Brake Pressure","Lap","Beacon"\n'
+                '"s","rpm","km/h","%","%","",""\n'
+                + "\n".join(
+                    f"{i * 0.1:.3f},{3000 + i * 50},{60.0 + i},80.0,0.0,1,0"
+                    for i in range(20)
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            # Sidecar metadata with auto-detected track & GoPro sync offset
+            meta_path = tmp_dir / "session_20261229_150000_meta.json"
+            meta_path.write_text(
+                json.dumps({
+                    "venue": "Laguna Seca",
+                    "gopro_sync_offset_s": 0.3125,
+                    "gopro_sync_wall_iso": "2026-12-29T15:00:00.312",
+                }),
+                encoding="utf-8",
+            )
+
+            created = convert_orphaned_csvs(tmp_dir)
+            self.assertEqual(len(created), 1)
+            ldx_path = created[0].with_suffix(".ldx")
+            self.assertTrue(ldx_path.exists())
+            ldx_text = ldx_path.read_text(encoding="utf-8")
+            self.assertIn('Id="Venue" Value="Laguna Seca"', ldx_text)
+            self.assertIn('Id="GOPRO_SYNC_START" Value="0.312500"', ldx_text)
+            self.assertIn('<MarkerGroup Name="VideoSync">', ldx_text)
+
+            # Second run finds no remaining orphans
+            self.assertEqual(convert_orphaned_csvs(tmp_dir), [])
+
+    def test_graceful_usb_reconnect_preserves_session(self):
+        class GlitchyBackend(CANBackendBase):
+            name = "glitchy_mock"
+
+            def __init__(self):
+                self.connects = 0
+                self.calls = 0
+
+            def connect(self):
+                self.connects += 1
+
+            def close(self):
+                pass
+
+            def read_frames(self, timeout=0.02):
+                self.calls += 1
+                if self.calls == 2:
+                    raise OSError(5, "Input/output error")
+                if self.calls >= 5:
+                    import can_logger
+                    can_logger.RUNNING = False
+                # Valid 0x202 frame: 4000 RPM, 80 km/h, 50% throttle
+                payload = bytes([0x3E, 0x80, 0x1F, 0x40, 0x7D, 0x00, 0x00, 0x00])
+                return [CANFrame(timestamp=1000.0 + self.calls * 0.1, arb_id=0x202, data=payload)]
+
+        backend = GlitchyBackend()
+        with tempfile.TemporaryDirectory() as tmp:
+            args = argparse.Namespace(
+                backend="elm327",
+                bus="hs",
+                port="/dev/ttyUSB0",
+                baud=38400,
+                no_boost=True,
+                iface="can0",
+                replay_file=None,
+                realtime=False,
+                hz=10,
+                logs_dir=tmp,
+                venue="Streets of Willow",
+                track="auto",
+                raw_can=True,
+                no_web=True,
+                web_port=8080,
+                no_gps=True,
+                no_export=False,
+                quiet=True,
+            )
+            fake_clock = [1000.0]
+            def _tick_time():
+                fake_clock[0] += 0.12
+                return fake_clock[0]
+
+            with mock.patch("can_logger.build_backend", return_value=backend), \
+                 mock.patch("can_logger.time.sleep", return_value=None), \
+                 mock.patch("can_logger.time.time", side_effect=_tick_time):
+                csv_out = run_logger(args)
+
+            self.assertEqual(backend.connects, 2)
+            self.assertIsNotNone(csv_out)
+            self.assertTrue(csv_out.exists())
+            # Single uninterrupted session exported cleanly to .ld and .ldx
+            self.assertEqual(len(list(Path(tmp).glob("*.ld"))), 1)
+            self.assertEqual(len(list(Path(tmp).glob("*_raw.log"))), 1)
 
 
 if __name__ == "__main__":

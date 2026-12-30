@@ -116,6 +116,9 @@ debug_state = {
     "raw_bytes": 0,
     "can_frames": {},
     "obd_disabled": [],
+    "detected_track": "Streets of Willow",
+    "usb_reconnects": 0,
+    "gopro_sync_offset_s": None,
     "log_lines": [],
 }
 
@@ -2295,7 +2298,7 @@ DEBUG_HTML_PAGE = """<!DOCTYPE html>
           ? `<span class="badge ok">${ports.join(', ')}</span>`
           : `<span class="badge err">NO /dev/ttyUSB* FOUND</span>`;
         document.getElementById('usbMeta').textContent =
-          `Uptime: ${Math.floor(data.uptime_s || 0)}s | GPS UART: ${data.gps_uart ? 'OK' : 'missing'}`;
+          `Uptime: ${Math.floor(data.uptime_s || 0)}s | GPS UART: ${data.gps_uart ? 'OK' : 'missing'} | USB Reconnects: ${d.usb_reconnects || 0}`;
 
         // Card 4: GPS
         const gpsOk = t.gps_fix && t.gps_alive;
@@ -2303,7 +2306,7 @@ DEBUG_HTML_PAGE = """<!DOCTYPE html>
           ? `<span class="badge ok">LOCKED (${t.sats || 0} SATS)</span>`
           : (t.gps_alive ? `<span class="badge warn">SEARCHING (${t.sats || 0} SATS)</span>` : `<span class="badge err">NO GPS DATA</span>`);
         document.getElementById('gpsMeta').textContent =
-          `${(t.lat || 0).toFixed(6)}, ${(t.lon || 0).toFixed(6)} | ${(t.gps_speed || 0).toFixed(1)} mph`;
+          `${d.detected_track || '--'} | ${(t.lat || 0).toFixed(5)}, ${(t.lon || 0).toFixed(5)}`;
 
         // CAN Table
         document.getElementById('overflowTag').textContent = `Buffer Overflows: ${d.overflow_count || 0}`;
@@ -2366,8 +2369,9 @@ DEBUG_HTML_PAGE = """<!DOCTYPE html>
           ['Longitude', `${(t.lon || 0).toFixed(7)}`],
           ['Altitude / Heading', `${(t.alt || 0).toFixed(1)} m / ${(t.heading || 0).toFixed(1)} deg`],
           ['Lap / Lap Time', `Lap ${t.lap || 1} (${(t.lap_time || 0).toFixed(2)} s)`],
+          ['Detected Track', `${d.detected_track || '--'}`],
           ['Session Time', `${t.session_time || '00:00'}`],
-          ['GoPro', `${t.gopro_recording ? 'REC' : (t.gopro_connected ? 'READY' : 'OFFLINE')}`],
+          ['GoPro / Sync', `${t.gopro_recording ? 'REC' : (t.gopro_connected ? 'READY' : 'OFFLINE')}${d.gopro_sync_offset_s !== null && d.gopro_sync_offset_s !== undefined ? ' (+' + Number(d.gopro_sync_offset_s).toFixed(2) + 's)' : ''}`],
         ]);
 
         // Console

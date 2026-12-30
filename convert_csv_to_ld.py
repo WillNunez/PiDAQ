@@ -13,6 +13,7 @@ Produces clean, fixed-rate MoTeC i2 Pro sessions with:
 
 import argparse
 import datetime
+import json
 import struct
 import sys
 from pathlib import Path
@@ -177,24 +178,53 @@ def _resample_series(
     return np.interp(grid_t, src_t, src_y)
 
 
+def _session_base_name(csv_path: Path) -> str:
+    base_name = csv_path.stem
+    for suffix in ("_hscan_motec", "_motec", "_telemetry"):
+        if base_name.endswith(suffix):
+            base_name = base_name[:-len(suffix)]
+            break
+    return base_name
+
+
 def convert_csv_to_motec_ld(
     csv_path: Path,
     output_ld_path: Optional[Path] = None,
     target_hz: Optional[int] = None,
+    venue_override: Optional[str] = None,
+    gopro_sync_offset_s: Optional[float] = None,
+    gopro_sync_wall_iso: Optional[str] = None,
 ) -> Tuple[Path, Path]:
     """
     Convert a MoTeC CSV file to native fixed-rate `.ld` and `.ldx` files.
+    Auto-loads optional companion `<session>_meta.json` for detected track venue
+    and GoPro video sync offsets (`GOPRO_SYNC_START`).
     """
     csv_path = Path(csv_path)
+    base_name = _session_base_name(csv_path)
     if output_ld_path is None:
-        base_name = csv_path.stem
-        for suffix in ("_hscan_motec", "_motec", "_telemetry"):
-            if base_name.endswith(suffix):
-                base_name = base_name[:-len(suffix)]
-                break
         output_ld_path = csv_path.parent / f"{base_name}.ld"
     else:
         output_ld_path = Path(output_ld_path)
+
+    # Load optional sidecar metadata saved during live logging (power-cut safe)
+    meta_sidecar: Dict[str, object] = {}
+    meta_path = csv_path.parent / f"{base_name}_meta.json"
+    if meta_path.exists():
+        try:
+            meta_sidecar = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta_sidecar = {}
+
+    if venue_override is None and meta_sidecar.get("venue"):
+        venue_override = str(meta_sidecar["venue"])
+    if gopro_sync_offset_s is None and meta_sidecar.get("gopro_sync_offset_s") is not None:
+        try:
+            gopro_sync_offset_s = float(meta_sidecar["gopro_sync_offset_s"])
+        except (TypeError, ValueError):
+            gopro_sync_offset_s = None
+    if gopro_sync_wall_iso is None and meta_sidecar.get("gopro_sync_wall_iso"):
+        gopro_sync_wall_iso = str(meta_sidecar["gopro_sync_wall_iso"])
 
     metadata, channel_names, records, beacon_times = parse_motec_csv(csv_path)
     if not records:
@@ -263,7 +293,7 @@ def convert_csv_to_motec_ld(
     data_ptr = meta_ptr + len(channels_meta) * chanheadsize
     event_ptr = struct.calcsize(ldHead.fmt)
 
-    venue = metadata.get("Venue", "Streets of Willow")
+    venue = venue_override or metadata.get("Venue", "Streets of Willow")
     vehicle = metadata.get("Vehicle", "Mazda MX-5 ND2")
     driver = metadata.get("Driver", "Will Nunez")
     comment = metadata.get("Comment", "ND-2 Track Telemetry")
@@ -302,12 +332,25 @@ def convert_csv_to_motec_ld(
     ld_obj.write(str(output_ld_path))
     print(f"[+] Exported MoTeC .ld binary: {output_ld_path.name} ({len(channs)} ch @ {freq} Hz, {len(grid_t)} samples)")
 
-    # Generate companion .ldx XML index with lap beacons
+    # Generate companion .ldx XML index with lap beacons and optional GoPro video sync
     ldx_path = output_ld_path.with_suffix(".ldx")
     markers_xml = [
         f'        <Marker Flags="0" Time="{b_time:.6f}" Value="{b_time:.6f}" Version="100"/>'
         for b_time in beacon_times_rel
     ]
+
+    video_sync_group_xml = ""
+    gopro_details_xml = ""
+    if gopro_sync_offset_s is not None:
+        sync_t = max(0.0, float(gopro_sync_offset_s) - float(t_offset))
+        video_sync_group_xml = (
+            '\n      <MarkerGroup Name="VideoSync">\n'
+            f'        <Marker Flags="0" Name="GOPRO_SYNC_START" Time="{sync_t:.6f}" Value="{sync_t:.6f}" Version="100"/>\n'
+            '      </MarkerGroup>'
+        )
+        gopro_details_xml += f'\n    <String Id="GOPRO_SYNC_START" Value="{sync_t:.6f}"/>'
+        if gopro_sync_wall_iso:
+            gopro_details_xml += f'\n    <String Id="GoPro Sync Wall Time" Value="{gopro_sync_wall_iso}"/>'
 
     ldx_content = f"""<?xml version="1.0"?>
 <LDXFile ExplicitTime="0" Version="1.6">
@@ -315,7 +358,7 @@ def convert_csv_to_motec_ld(
     <Layer>
       <MarkerGroup Name="Beacons">
 {chr(10).join(markers_xml)}
-      </MarkerGroup>
+      </MarkerGroup>{video_sync_group_xml}
     </Layer>
   </Layers>
   <Details>
@@ -323,7 +366,7 @@ def convert_csv_to_motec_ld(
     <String Id="Vehicle ID" Value="{vehicle}"/>
     <String Id="Driver" Value="{driver}"/>
     <String Id="Short Comment" Value="{comment}"/>
-    <String Id="Event Session" Value="{session_num}"/>
+    <String Id="Event Session" Value="{session_num}"/>{gopro_details_xml}
   </Details>
 </LDXFile>
 """
@@ -332,6 +375,48 @@ def convert_csv_to_motec_ld(
     print(f"[+] Exported MoTeC .ldx index:  {ldx_path.name}")
 
     return output_ld_path, ldx_path
+
+
+def convert_orphaned_csvs(
+    logs_dir: Path,
+    exclude_csv: Optional[Path] = None,
+    target_hz: Optional[int] = None,
+) -> List[Path]:
+    """
+    Find any MoTeC CSV sessions in `logs_dir` that are missing `.ld` or `.ldx`
+    (e.g. after a 12V power cut or USB disconnect) and export them automatically.
+    Returns list of newly generated `.ld` paths.
+    """
+    logs_dir = Path(logs_dir)
+    if not logs_dir.exists():
+        return []
+    excluded = Path(exclude_csv).resolve() if exclude_csv else None
+    created: List[Path] = []
+
+    candidates = sorted(
+        list(logs_dir.glob("session_*_hscan_motec.csv"))
+        + list(logs_dir.glob("session_*_motec.csv")),
+        key=lambda p: p.stat().st_mtime,
+    )
+    for csv_file in candidates:
+        if excluded and csv_file.resolve() == excluded:
+            continue
+        try:
+            if csv_file.stat().st_size < 512:
+                continue
+        except OSError:
+            continue
+        base_name = _session_base_name(csv_file)
+        ld_path = csv_file.parent / f"{base_name}.ld"
+        ldx_path = csv_file.parent / f"{base_name}.ldx"
+        if ld_path.exists() and ldx_path.exists():
+            continue
+        try:
+            out_ld, _ = convert_csv_to_motec_ld(csv_file, output_ld_path=ld_path, target_hz=target_hz)
+            created.append(out_ld)
+        except Exception as exc:
+            print(f"[-] Orphan CSV export skipped for {csv_file.name}: {exc}")
+    return created
 
 
 def convert_all_in_dir(logs_dir: Path, target_hz: Optional[int] = None) -> None:

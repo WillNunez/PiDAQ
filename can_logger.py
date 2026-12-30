@@ -38,6 +38,7 @@ from can_backends import (
     SocketCANBackend,
 )
 from nd2_dbc import ND2CANDecoder, ND2Calibration
+from tracks import TrackDetector, haversine_distance
 
 try:
     import serial
@@ -136,15 +137,6 @@ signal.signal(signal.SIGINT, _handle_exit)
 signal.signal(signal.SIGTERM, _handle_exit)
 
 
-def haversine_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    r = 6371000.0
-    phi1, phi2 = math.radians(lat1), math.radians(lat2)
-    dphi = math.radians(lat2 - lat1)
-    dlam = math.radians(lon2 - lon1)
-    a = math.sin(dphi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlam / 2.0) ** 2
-    return r * 2.0 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
-
-
 def parse_nmea_coord(raw_val: str, direction: str) -> float:
     if not raw_val:
         return 0.0
@@ -209,13 +201,18 @@ class GPSReceiver(threading.Thread):
         ser.close()
 
 
-def _trigger_gopro_async(start: bool) -> None:
+def _trigger_gopro_async(start: bool, on_sync=None) -> None:
     if not gopro:
         return
 
     def _run():
         if start:
-            gopro.start_recording()
+            sync_ts = gopro.start_recording()
+            if sync_ts is not None and on_sync:
+                try:
+                    on_sync(sync_ts)
+                except Exception:
+                    pass
         else:
             gopro.stop_recording()
 
@@ -244,10 +241,59 @@ class CANSessionManager:
         self.csv_file = None
         self.raw_file = None
         self.csv_path: Optional[Path] = None
+        self.meta_path: Optional[Path] = None
         self.session_start_time: Optional[float] = None
+        self.gopro_sync_offset_s: Optional[float] = None
+        self.gopro_sync_wall_iso: Optional[str] = None
         self.record_count = 0
         self._last_fsync = 0.0
         self.lock = threading.Lock()
+
+    def _write_meta_locked(self) -> None:
+        if not self.meta_path:
+            return
+        payload = {"venue": self.venue}
+        if self.gopro_sync_offset_s is not None:
+            payload["gopro_sync_offset_s"] = round(self.gopro_sync_offset_s, 6)
+        if self.gopro_sync_wall_iso:
+            payload["gopro_sync_wall_iso"] = self.gopro_sync_wall_iso
+        try:
+            self.meta_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+    def set_venue(self, venue: str) -> None:
+        with self.lock:
+            if venue and venue != self.venue:
+                self.venue = venue
+                if self.is_recording:
+                    self._write_meta_locked()
+
+    def record_gopro_sync(self, sync_wall_ts: float) -> Optional[float]:
+        with self.lock:
+            if not self.is_recording or self.session_start_time is None:
+                return None
+            self.gopro_sync_offset_s = max(0.0, sync_wall_ts - self.session_start_time)
+            self.gopro_sync_wall_iso = datetime.fromtimestamp(sync_wall_ts).isoformat(timespec="milliseconds")
+            self._write_meta_locked()
+            print(f"[+] GoPro sync offset captured: +{self.gopro_sync_offset_s:.3f}s")
+            return self.gopro_sync_offset_s
+
+    def flush_now(self) -> None:
+        """Immediately flush and fsync active CSV + raw log (e.g. before USB reconnect)."""
+        with self.lock:
+            if self.csv_file:
+                try:
+                    self.csv_file.flush()
+                    os.fsync(self.csv_file.fileno())
+                except OSError:
+                    pass
+            if self.raw_file:
+                try:
+                    self.raw_file.flush()
+                    os.fsync(self.raw_file.fileno())
+                except OSError:
+                    pass
 
     def start_session(self) -> bool:
         with self.lock:
@@ -255,6 +301,9 @@ class CANSessionManager:
                 return True
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             self.csv_path = self.logs_dir / f"session_{ts}_hscan_motec.csv"
+            self.meta_path = self.logs_dir / f"session_{ts}_meta.json"
+            self.gopro_sync_offset_s = None
+            self.gopro_sync_wall_iso = None
             try:
                 self.csv_file = open(self.csv_path, "w", encoding="utf-8")
                 f = self.csv_file
@@ -281,7 +330,7 @@ class CANSessionManager:
                 self.record_count = 0
                 self.is_recording = True
                 print(f"\n[+] NEW HS-CAN DAQ SESSION: {self.csv_path.name}")
-                _trigger_gopro_async(start=True)
+                _trigger_gopro_async(start=True, on_sync=self.record_gopro_sync)
                 return True
             except Exception as exc:
                 print(f"[-] Failed to start session: {exc}")
@@ -289,6 +338,9 @@ class CANSessionManager:
 
     def stop_session(self, wait_for_export: bool = False) -> bool:
         saved_path = None
+        venue_snap = self.venue
+        gopro_offset_snap = self.gopro_sync_offset_s
+        gopro_wall_snap = self.gopro_sync_wall_iso
         with self.lock:
             if not self.is_recording:
                 return False
@@ -305,6 +357,7 @@ class CANSessionManager:
             if self.raw_file:
                 try:
                     self.raw_file.flush()
+                    os.fsync(self.raw_file.fileno())
                     self.raw_file.close()
                 except Exception:
                     pass
@@ -316,7 +369,13 @@ class CANSessionManager:
             def _export(p: Path):
                 try:
                     import convert_csv_to_ld
-                    convert_csv_to_ld.convert_csv_to_motec_ld(p, target_hz=self.sample_rate_hz)
+                    convert_csv_to_ld.convert_csv_to_motec_ld(
+                        p,
+                        target_hz=self.sample_rate_hz,
+                        venue_override=venue_snap,
+                        gopro_sync_offset_s=gopro_offset_snap,
+                        gopro_sync_wall_iso=gopro_wall_snap,
+                    )
                 except Exception as exc:
                     print(f"[-] MoTeC .ld export error: {exc}")
 
@@ -432,8 +491,29 @@ def run_logger(args: argparse.Namespace) -> Optional[Path]:
                 "can_connected": False,
                 "can_status": "Connecting...",
                 "last_error": "",
+                "detected_track": args.venue,
+                "usb_reconnects": 0,
             })
         _dbg_log(f"[*] Starting PiDAQ ({backend.name}, {args.bus.upper()}-CAN, target {target_hz} Hz)")
+
+    # Background backfill: auto-convert any orphaned CSVs left behind by a 12V power cut or crash
+    if args.backend != "replay" and not args.no_export:
+        def _backfill_orphans() -> None:
+            try:
+                import convert_csv_to_ld
+                created = convert_csv_to_ld.convert_orphaned_csvs(logs_dir)
+                for p in created:
+                    _dbg_log(f"[+] Backfilled orphaned session: {p.name}")
+            except Exception as exc:
+                _dbg_log(f"[-] Orphan backfill error: {exc}")
+
+        threading.Thread(target=_backfill_orphans, daemon=True).start()
+
+    track_detector = TrackDetector(
+        forced_track_id=getattr(args, "track", "auto"),
+        fallback_venue=args.venue,
+    )
+    session_mgr.set_venue(track_detector.venue_name)
 
     # Keep HTTP debug/cockpit dashboard alive while waiting for USB CAN cable / ignition
     if args.backend == "replay":
@@ -493,12 +573,12 @@ def run_logger(args: argparse.Namespace) -> Optional[Path]:
 
     can_frame_stats = {}
     loop_rate_window = []
+    usb_reconnects = 0
 
     current_lap = 1
     lap_start_time = time.time()
     best_lap_time = 0.0
     total_lap_distance = 0.0
-    in_gate_zone = False
     peak_lat_g = 0.0
 
     last_speed_mps = 0.0
@@ -509,9 +589,64 @@ def run_logger(args: argparse.Namespace) -> Optional[Path]:
     last_row_ts = 0.0
     loop_count = 0
 
+    def _recover_can_connection(exc: Exception) -> bool:
+        """Gracefully reconnect USB/CAN adapter mid-drive without splitting the session."""
+        nonlocal usb_reconnects
+        err_str = str(exc)
+        print(f"\n[!] CAN I/O glitch ({err_str}) — flushing & attempting graceful reconnect...")
+        session_mgr.flush_now()
+        try:
+            backend.close()
+        except Exception:
+            pass
+        if HAS_WEB_SERVER and not args.no_web:
+            with telemetry_server.telemetry_lock:
+                telemetry_server.debug_state.update({
+                    "can_connected": False,
+                    "can_status": "Reconnecting after USB glitch...",
+                    "last_error": err_str,
+                })
+            _dbg_log(f"[!] CAN I/O error: {err_str} (reconnecting...)")
+
+        while RUNNING:
+            for _ in range(15):
+                if not RUNNING:
+                    return False
+                time.sleep(0.1)
+            try:
+                backend.connect()
+                usb_reconnects += 1
+                chip = getattr(backend, "chip_id", backend.name)
+                baud = getattr(backend, "active_baud", 0)
+                print(f"\n[+] Reconnected {chip} @ {baud} baud (recovery #{usb_reconnects}) — continuing session!")
+                if HAS_WEB_SERVER and not args.no_web:
+                    with telemetry_server.telemetry_lock:
+                        telemetry_server.debug_state.update({
+                            "can_connected": True,
+                            "can_status": f"Connected ({args.bus.upper()}-CAN)",
+                            "chip_id": chip,
+                            "uart_baud": baud,
+                            "last_error": "",
+                            "usb_reconnects": usb_reconnects,
+                        })
+                    _dbg_log(f"[+] Reconnected {chip} @ {baud} baud (recovery #{usb_reconnects})")
+                return True
+            except Exception as rec_exc:
+                if HAS_WEB_SERVER and not args.no_web:
+                    with telemetry_server.telemetry_lock:
+                        telemetry_server.debug_state["last_error"] = str(rec_exc)
+        return False
+
     try:
         while RUNNING:
-            frames = backend.read_frames(timeout=min(0.025, min_row_dt))
+            try:
+                frames = backend.read_frames(timeout=min(0.025, min_row_dt))
+            except Exception as io_exc:
+                if args.backend == "replay":
+                    raise
+                if not _recover_can_connection(io_exc):
+                    break
+                continue
             if isinstance(backend, ReplayBackend) and backend.done and not frames:
                 break
 
@@ -531,8 +666,15 @@ def run_logger(args: argparse.Namespace) -> Optional[Path]:
                 if args.raw_can:
                     session_mgr.write_raw_frame(f.timestamp, backend.name, f.arb_id, f.data)
 
-            # Optional slow OBD health poll on ELM327 (IAT, Fuel, Load, Volts)
-            slow_vals = backend.query_obd_slow()
+            # Optional slow OBD health poll on ELM327 (IAT, Fuel, Load, Volts, etc.)
+            try:
+                slow_vals = backend.query_obd_slow()
+            except Exception as io_exc:
+                if args.backend == "replay":
+                    raise
+                if not _recover_can_connection(io_exc):
+                    break
+                continue
             if slow_vals:
                 st = decoder.state
                 for k, v in slow_vals.items():
@@ -585,21 +727,28 @@ def run_logger(args: argparse.Namespace) -> Optional[Path]:
             if abs(s.lat_g) > peak_lat_g:
                 peak_lat_g = abs(s.lat_g)
 
-            # Start/Finish Gate Beacon Detection
+            # Multi-Track Auto-Detection & Start/Finish Gate Beacon
             beacon = 0
-            if gps.fix_valid and gps.lat != 0.0 and gps.lon != 0.0:
-                if haversine_distance(gps.lat, gps.lon, GATE_LAT, GATE_LON) <= GATE_RADIUS_METERS:
-                    if not in_gate_zone and current_lap_time >= MIN_LAP_TIME_SEC:
-                        beacon = 1
-                        if best_lap_time == 0.0 or current_lap_time < best_lap_time:
-                            best_lap_time = current_lap_time
-                        print(f"\n[🏁] LAP {current_lap} COMPLETE: {current_lap_time:.2f}s (Best: {best_lap_time:.2f}s)")
-                        lap_start_time = now
-                        total_lap_distance = 0.0
-                        in_gate_zone = True
-                        current_lap += 1
-                else:
-                    in_gate_zone = False
+            if gps.fix_valid and (gps.lat != 0.0 or gps.lon != 0.0):
+                beacon, _, venue_changed = track_detector.update(
+                    lat=gps.lat,
+                    lon=gps.lon,
+                    current_lap_time=current_lap_time,
+                    heading_deg=gps.heading,
+                    speed_kmh=gps.speed_kmh,
+                )
+                if venue_changed:
+                    session_mgr.set_venue(track_detector.venue_name)
+                    print(f"\n[+] Track auto-detected: {track_detector.venue_name}")
+                    _dbg_log(f"[+] Track auto-detected: {track_detector.venue_name}")
+                if beacon:
+                    if best_lap_time == 0.0 or current_lap_time < best_lap_time:
+                        best_lap_time = current_lap_time
+                    print(f"\n[🏁] LAP {current_lap} COMPLETE ({track_detector.venue_name}): {current_lap_time:.2f}s (Best: {best_lap_time:.2f}s)")
+                    _dbg_log(f"[+] Lap {current_lap} complete: {current_lap_time:.2f}s ({track_detector.venue_name})")
+                    lap_start_time = now
+                    total_lap_distance = 0.0
+                    current_lap += 1
 
             if session_mgr.is_recording:
                 coast_flag = 1 if (effective_speed > 10.0 and s.throttle_pct < 5.0 and s.brake_pressure_pct < 2.0) else 0
@@ -722,6 +871,9 @@ def run_logger(args: argparse.Namespace) -> Optional[Path]:
                             "raw_bytes": raw_sz,
                             "can_frames": snap_frames,
                             "obd_disabled": sorted(getattr(backend, "_obd_disabled", set())),
+                            "detected_track": track_detector.venue_name,
+                            "usb_reconnects": usb_reconnects,
+                            "gopro_sync_offset_s": session_mgr.gopro_sync_offset_s,
                         })
                 except Exception:
                     pass
@@ -779,7 +931,8 @@ def main() -> None:
     parser.add_argument("--realtime", action="store_true", help="Pace replay at real wall-clock speed")
     parser.add_argument("--hz", type=int, default=None, help="Logging & MoTeC export sample rate (Hz)")
     parser.add_argument("--logs-dir", default=str(Path(__file__).parent / "logs"), help="Output logs directory")
-    parser.add_argument("--venue", default=VENUE_NAME, help="Track venue name for MoTeC metadata")
+    parser.add_argument("--venue", default=VENUE_NAME, help="Fallback track venue name for MoTeC metadata")
+    parser.add_argument("--track", default="auto", help="Track ID from tracks.json or 'auto' for GPS proximity detection")
     parser.add_argument("--raw-can", action="store_true", help="Also record raw candump .log alongside CSV")
     parser.add_argument("--no-web", action="store_true", help="Disable embedded HTTP cockpit dashboard")
     parser.add_argument("--web-port", type=int, default=8080, help="HTTP cockpit dashboard port")

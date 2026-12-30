@@ -17,6 +17,7 @@ logs/*.csv
 logs/*.ld
 logs/*.ldx
 logs/*.log
+logs/*_meta.json
 !logs/.gitkeep
 
 # Local device credentials
